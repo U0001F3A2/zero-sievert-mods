@@ -34,6 +34,8 @@ shows its next reinforcement (+1, +2, +3 and on, with no top level) the way the 
 - **Fallback.** If the build screen cannot be used (another game version, or another mod already
   replaces the same screen file), each slot gets an **[F] Reinforce** row instead: press once to see
   the cost, again within 10 s to buy.
+- **Languages.** The text is in Korean, Simplified Chinese or English, following the game's language setting
+  (also with the Korean of the Vanilla Korean Translation Revision mod). The log stays English.
 
 | Module | Vanilla max | Each + adds | Limit |
 |---|---|---|---|

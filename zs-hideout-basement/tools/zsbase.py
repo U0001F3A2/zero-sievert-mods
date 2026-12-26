@@ -111,7 +111,8 @@ class Game:
 
     def __init__(self, mod_enabled=True, cow_arrays=False, patched_slots=None, no_bridge=False,
                  strict_and_or=False, blocked_cells=(), registry_key=MOD_NAME,
-                 registry_enabled=True, registry_wraps=False):
+                 registry_enabled=True, registry_wraps=False, lang="english"):
+        self.lang = lang
         self.registry_wraps = registry_wraps  # the registry keeps a wrapper, not the mod's own function
         self.registry_key = registry_key  # the key of this mod's entry in global.Mods_Data
         self.registry_enabled = registry_enabled
@@ -398,6 +399,11 @@ class Game:
                                                    "event_functions": {"enter_hub": None}}}
         self._boot_mod()
 
+    def switch(self, lang):
+        """The player picks another language in the settings."""
+        self.lang = lang
+        self.fire("language_changed", lang)
+
     def _entry(self):
         return self.G["Mods_Data"].setdefault(self.registry_key, {
             "enabled": self.registry_enabled, "mod_name": self.registry_key, "mod_id": MOD_ID,
@@ -585,6 +591,7 @@ class Game:
             "ArrayPush": push,
             "String": lambda env, v: ("%g" % v) if isinstance(v, float) else str(v),
             "GameIsInHub": lambda env: g.room == "r_hub",
+            "LanguageGetCurrent": lambda env: g.lang,
             "RoomGetCurrent": lambda env: g.room,
             "TileGet": tile_get,
             "TileSet": tile_set,

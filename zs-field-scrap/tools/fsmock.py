@@ -111,7 +111,7 @@ def gun(item, durability=100.0, mods=None, ammo=None, ammo_q=0, x=0.0, y=0.0, pl
 
 class Game:
     def __init__(self, strict_and_or=False, no_bridge=False, missing_fns=(), registry_key=MOD_NAME,
-                 shared_gml=False, factory_throws=0):
+                 shared_gml=False, factory_throws=0, lang="english"):
         self.strict_and_or = strict_and_or
         self.no_bridge = no_bridge
         self.missing_fns = set(missing_fns)
@@ -119,6 +119,7 @@ class Game:
         self.shared_gml = shared_gml
         self.factory_throws = factory_throws   # the GML factory throws this many times
         self.names = {}                        # display names (default "Name of <id>")
+        self.lang = lang                       # the language picked in the settings (LanguageGetCurrent)
         # the world
         self.room = "r_main_menu"
         self.player = False
@@ -530,6 +531,11 @@ class Game:
                     finally:
                         self.G["__Mods_Context_Current"] = prior
 
+    def set_language(self, lang):
+        """The player picks another language in the settings."""
+        self.lang = lang
+        self.fire("language_changed", lang)
+
     def reload_mods(self):
         self.actions = []
         self.timers = {}
@@ -780,6 +786,7 @@ class Game:
             "Min": b_min,
             "Max": lambda env, *v: (num(*v), max(v))[1],
             "ItemGetSize": item_size,
+            "LanguageGetCurrent": lambda env: g.lang,
             "GameIsInHub": lambda env: g.room == "r_hub",
             "PlayerExists": lambda env: g.player,
             "InventoryIsOpen": lambda env: g.inv_open,

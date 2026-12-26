@@ -137,6 +137,22 @@ EN = {"ui.ux_base_now": "Now: [LEVEL]", "ui.ux_base_next_level": "Next level: [L
       "ui.base_max_level": "This module is at its highest level.", "ui.base_track": "Track",
       "item.needed_x_item_to_craft": "Needed [AMOUNT_REQUIRED] to craft: [ITEM_NAME]",
       "quest.item.needed_x_for_quest": "Needed [AMOUNT_REQUIRED] for quest: [QUEST_NAME]"}   # english.csv 2457-2458
+# the same rows in korean.csv (corean.csv has the same text for these) and chinese_simplified.csv
+KO = {"ui.ux_base_now": "현재: [LEVEL]", "ui.ux_base_next_level": "다음 레벨: [LEVEL]",
+      "ui.ux_base_short": "부족: [ITEMS]", "ui.ux_base_level_short": "Lv [LEVEL]", "ui.base_upgrade": "강화",
+      "ui.base_max_level": "이 모듈은 최대 레벨입니다.", "ui.base_track": "추적"}
+ZH = {"ui.ux_base_now": "当前：[LEVEL]", "ui.ux_base_next_level": "下一级：[LEVEL]",
+      "ui.ux_base_short": "缺少：[ITEMS]", "ui.ux_base_level_short": "[LEVEL]级", "ui.base_upgrade": "升级",
+      "ui.base_max_level": "该模块已达到最高等级。", "ui.base_track": "追踪"}
+GAME_TEXT = {"korean": KO, "corean": KO, "chinese_simplified": ZH}   # any other language: EN here
+DISPLAY_KO = ["", "의무실", "보관함", "침실", "주방", "재활용 센터", "체육관", "사거리", "대장간", "청소부", "정원",
+              "탄약 생산자", "작업장"]
+DISPLAY_ZH = ["", "医务室", "仓库", "休息室", "厨房", "回收站", "健身房", "试枪区", "锻造台", "拾荒者", "园圃", "制弹机",
+              "工坊"]
+GAME_MODULES = {"korean": DISPLAY_KO, "corean": DISPLAY_KO, "chinese_simplified": DISPLAY_ZH}
+ITEM_KO = dict(zip(MATERIALS, ["고철", "전선", "덕트 테이프", "나사", "가스관", "전자 부품"]))
+ITEM_ZH = dict(zip(MATERIALS, ["废金属", "电线", "胶带", "螺丝", "煤气管", "电子零件"]))
+GAME_ITEMS = {"korean": ITEM_KO, "corean": ITEM_KO, "chinese_simplified": ITEM_ZH}
 TRACK_CRAFT = "tracking type craft"
 TRACK_QUEST = "tracking type quest"
 
@@ -181,7 +197,8 @@ class Game:
                  short_removal=False, toast=True, spawn_returns=True, cull=True, rebate=False,
                  removal_answers=True, body_md5=BODY_MD5, mod_ui_file=True, ui_prior=None,
                  body_compiles=True, file_path=MOD_PATH, card_md5=CARD_MD5, ui_kit=True, no_toggle=False,
-                 case_hook=None, bag_room=None):
+                 case_hook=None, bag_room=None, language="english"):
+        self.language = language             # LanguageGetCurrent()
         self.case_hook = case_hook           # None, "remove", "recipe" or "callers"
         self.cased = {}                      # item -> count in another mod's storage cases
         self.bag_room = bag_room             # how many items inventory_add_item can place (None: all)
@@ -347,17 +364,29 @@ class Game:
         per = max(1, int(W // 12))
         return [text[i:i + per] for i in range(0, len(text), per)] or [""]
 
+    def tr(self, key):
+        return GAME_TEXT.get(self.language, EN).get(key, EN.get(key, key))
+
+    def set_language(self, language):
+        """The player picks a language in the settings: the event comes after the game's text is loaded."""
+        self.language = language
+        self.fire("language_changed", language)
+
+    def item_name(self, item):
+        name = self.G["item_data"].get(item, {}).get("basic", {}).get("name", "")
+        return GAME_ITEMS.get(self.language, {}).get(item, name)
+
     def ux_cb_tr(self, key):
-        return EN.get(key, key)
+        return self.tr(key)
 
     def language_get_string(self, key):
-        return EN.get(key, key)
+        return self.tr(key)
 
     def ux_base_level_short(self, n):
-        return EN["ui.ux_base_level_short"].replace("[LEVEL]", gml_string(n))
+        return self.tr("ui.ux_base_level_short").replace("[LEVEL]", gml_string(n))
 
     def base_card_next_title(self, x):
-        return EN["ui.ux_base_next_level"].replace("[LEVEL]", gml_string(x))
+        return self.tr("ui.ux_base_next_level").replace("[LEVEL]", gml_string(x))
 
     def ux_site_rect(self, name):
         if name in ("site build", "site track"):
@@ -405,7 +434,7 @@ class Game:
             lines = ["bonus a", "bonus b"]
             rows = self.base_card_wrap_lines(lines, W)
             L.update(panels=[{"x": 0.0, "w": W, "title": "Now: Lv %d" % lvl, "lines": lines, "rows": rows,
-                              "cols": 2.0}], panel_h=244.0, note={"text": EN["ui.base_max_level"], "col": 1.0},
+                              "cols": 2.0}], panel_h=244.0, note={"text": self.tr("ui.base_max_level"), "col": 1.0},
                      y_note=328.0, height=400.0)
         else:
             cw = (W - 48) // 2
@@ -841,7 +870,7 @@ class Game:
         return COMPONENT[int(m)]
 
     def base_module_get_name(self, m):
-        return DISPLAY[int(m)]
+        return GAME_MODULES.get(self.language, DISPLAY)[int(m)]
 
     def scr_draw_text_with_box(self, text, *rest):
         self.toasts.append(text)
@@ -1366,7 +1395,7 @@ class Game:
             "StashPageCount": lambda env: g.G["storage_slot_unlocked"],
             "StashGetPage": lambda env, p: [{"item": i, "quantity": float(q)} for i, q in g.items.items()
                                             if q and p == 0],
-            "ItemGetName": lambda env, i: g.G["item_data"].get(i, {}).get("basic", {}).get("name", ""),
+            "ItemGetName": lambda env, i: g.item_name(i),
             "ChestSetItemDropChance": chest_set,
             "InteractableAdd": interact_add,
             "InteractableRemove": interact_remove,
@@ -1380,6 +1409,7 @@ class Game:
             "PlayerRemoveModifier": modifier_remove,
             "FileDataRead": file_read,
             "FileDataWrite": file_write,
+            "LanguageGetCurrent": lambda env: g.language,
             "LanguageAddStrings": lambda env, lang, path: g.lang.append((lang, path)),
         }
 

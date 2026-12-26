@@ -44,12 +44,15 @@
 --    purchases, moving to the next reinforcement as the game's Track moves to the next level. Marks
 --    show only while the card offers the toggle, so they can always be turned off.
 --
+--  * Language: every text the player sees is chosen when it is shown (ml_t): Korean, Simplified Chinese,
+--    else English. The log stays English.
+--
 -- If anything is missing or behaves unexpectedly, the mod switches itself off and the game is
 -- vanilla: every module keeps its vanilla maximum. Removing the mod is safe for the same reason.
 -- Log: mod_logs/module_reinforcement.log
 
 ml_name = "Module Reinforcement"   -- must match meta.ini name (the game's mod registry key)
-ml_version = "v0.3.1"
+ml_version = "v0.3.2"
 ml_id = "module_reinforcement"     -- must match meta.ini id
 
 -- Balance
@@ -101,6 +104,7 @@ ml_table = [
 
 -- How each bonus is shown: [label, style, scale]. Styles: "x" a multiplier, "+" an amount,
 -- "kg", "min" per minute (the game's per-step value x 3600), "n" a count (value x scale).
+-- The labels in the other languages are below: the same keys.
 ml_show = {
     s43: ["Max HP", "+", 1], s44: ["Bleed chance", "x", 1], s46: ["HP regen/min", "min", 3600],
     s47: ["Radiation removed/min", "min", -3600],
@@ -115,8 +119,35 @@ ml_show = {
     s66: ["Daily ammo rolls", "n", 5], s67: ["Daily crate rolls", "n", 20],
     s70: ["Repair cost", "x", 1]
 }
+ml_show_ko = {
+    s43: "최대 체력", s44: "출혈 확률", s46: "분당 체력 회복", s47: "분당 방사능 제거",
+    s48: "취침 시 체력 회복", s49: "취침 시 방사능 회복", s54: "취침 시 에너지 회복", s55: "취침 시 상처 회복",
+    s56: "레이드 중 허기 감소 속도", s57: "레이드 중 갈증 감소 속도",
+    s72: "긍정적 상태 효과", s73: "부정적 상태 효과",
+    s68: "폐기 시 자재 획득량",
+    s60: "휴대 무게로 인한 피로", s0: "지구력", s1: "최대 휴대 무게",
+    s61: "처치 경험치", s62: "무기 피해",
+    s63: "일일 폐기물 생성 횟수", s64: "일일 수확 횟수", s66: "일일 탄약 생성 횟수", s67: "일일 상자 물품 생성 횟수",
+    s70: "수리 비용"
+}
+ml_show_zh = {
+    s43: "最大生命值", s44: "出血几率", s46: "每分钟生命恢复", s47: "每分钟辐射清除",
+    s48: "睡眠时生命恢复", s49: "睡眠时辐射缓解", s54: "睡眠时精力恢复", s55: "睡眠时伤口恢复",
+    s56: "突袭中饥饿消耗", s57: "突袭中口渴消耗",
+    s72: "正面状态效果", s73: "负面状态效果",
+    s68: "分解所得废料",
+    s60: "负重疲劳", s0: "耐力上限", s1: "负重上限",
+    s61: "击杀经验", s62: "武器伤害",
+    s63: "每日废料生成次数", s64: "每日收获次数", s66: "每日弹药生成次数", s67: "每日箱子物品生成次数",
+    s70: "修理成本"
+}
+-- the modules' names when the game's own cannot be read
 ml_names = ["", "Medical", "Storage", "Bed", "Kitchen", "Recycling", "Gym", "Shooting range", "Forge",
             "Scavenger", "Garden", "Ammo", "Workshop"]
+ml_names_ko = ["", "의무실", "보관함", "침실", "주방", "재활용 센터", "체육관", "사격장", "대장간",
+               "청소부", "정원", "탄약 생산자", "작업장"]
+ml_names_zh = ["", "医务室", "仓库", "休息室", "厨房", "回收站", "健身房", "试枪区", "锻造台",
+               "拾荒者", "园圃", "制弹机", "工坊"]
 
 ml_needed_api = ["variable_global_get", "asset_get_index", "method", "is_method", "is_array", "is_real",
                  "is_struct", "array_length", "array_set", "instance_number", "instance_find",
@@ -234,6 +265,24 @@ ml_fill(ml_gbase, ml_slots, 0)
 ml_log = func(_text) {
     ModLog(ml_version + " | " + _text)
     ShowDebugMessage("[Module Reinforcement] " + _text)
+}
+
+-- The language of this mod's text now: "ko", "zh" or "en". "corean" is the Korean of the Workshop mod
+-- Vanilla Korean Translation Revision.
+ml_lang = func() {
+    let _l = LanguageGetCurrent()
+    if _l == "korean" { return "ko" }
+    if _l == "corean" { return "ko" }
+    if _l == "chinese_simplified" { return "zh" }
+    return "en"
+}
+
+-- The text for the language now. Called when a text is shown, never kept from the load.
+ml_t = func(_en, _ko, _zh) {
+    let _l = ml_lang()
+    if _l == "ko" { return _ko }
+    if _l == "zh" { return _zh }
+    return _en
 }
 
 -- Switch off for this session: the game rebuilds every bonus next frame, so play is vanilla.
@@ -952,6 +1001,9 @@ ml_cost = func(_m, _next) {
     return _out
 }
 
+-- between the items of a list in a notice
+ml_sep = func() { return ml_t(", ", ", ", "、") }
+
 -- "" when the bag and stash hold everything, else what is short ("Drill 1/2, ...")
 ml_missing = func(_cost) {
     let _text = ""
@@ -959,7 +1011,7 @@ ml_missing = func(_cost) {
     while _k < ArrayLength(_cost) {
         let _have = ml_count(_cost[_k][0])
         if _have < _cost[_k][1] {
-            if _text != "" { _text += ", " }
+            if _text != "" { _text += ml_sep() }
             _text += ml_item_name(_cost[_k][0]) + " " + String(_have) + "/" + String(_cost[_k][1])
         }
         _k += 1
@@ -1006,8 +1058,9 @@ ml_pay_order = func(_cost) {
     return _first
 }
 
--- Pays item by item, each checked by counting again. Returns "" when all was paid, else which item
--- did not come out in full (it stops there). ml_paid then lists what did come out: [[item, qty], ...].
+-- Pays item by item, each checked by counting again. Returns undefined when all was paid, else the item
+-- that did not come out in full: [item, taken, needed] (it stops there). ml_paid then
+-- lists what did come out: [[item, qty], ...].
 ml_pay = func(_cost, _kit) {
     ml_paid = []
     let _k = 0
@@ -1028,12 +1081,12 @@ ml_pay = func(_cost, _kit) {
         }
         if !_done {
             if _taken > 0 { ArrayPush(ml_paid, [_id, _taken]) }
-            return ml_item_name(_id) + ": " + String(_taken) + " of " + String(_need) + " taken"
+            return [_id, _taken, _need]
         }
         if _taken > 0 { ArrayPush(ml_paid, [_id, _taken]) }
         _k += 1
     }
-    return ""
+    return undefined
 }
 
 -- Gives back what a failed payment took (ml_paid), into the bag; the game puts what does not fit in a
@@ -1068,7 +1121,7 @@ ml_module_name = func(_m) {
         let _s = _f(_m)
         if IsString(_s) { if _s != "" { return _s } }
     }
-    return ml_names[_m]
+    return ml_t(ml_names[_m], ml_names_ko[_m], ml_names_zh[_m])
 }
 
 ml_item_name = func(_id) {
@@ -1080,6 +1133,11 @@ ml_item_name = func(_id) {
 ml_num = func(_v, _digits) {
     let _p = Power(10, _digits)
     return String(Round(_v * _p) / _p)
+}
+
+-- the label of the bonus ml_show[_key]
+ml_show_label = func(_key) {
+    return ml_t(StructGet(ml_show, _key)[0], StructGet(ml_show_ko, _key), StructGet(ml_show_zh, _key))
 }
 
 ml_fmt = func(_show, _v) {
@@ -1094,30 +1152,37 @@ ml_fmt = func(_show, _v) {
 ml_stats = func(_m, _E) {
     if _m == ml_storage {
         let _pages = ml_api.variable_global_get("storage_slot_unlocked")
-        return "+1 stash page (" + String(_pages) + " of " + String(ml_page_cap) + " now)"
+        let _of = String(_pages) + "/" + String(ml_page_cap)
+        return ml_t("+1 stash page (" + String(_pages) + " of " + String(ml_page_cap) + " now)",
+                    "보관함 페이지 +1 (현재 " + _of + ")",
+                    "库存页 +1（当前" + _of + "）")
     }
     let _text = ""
+    let _sep = ml_t(", ", ", ", "，")
     let _rows = ml_table[_m].rows
     let _r = 0
     while _r < ArrayLength(_rows) {
-        let _show = StructGet(ml_show, "s" + String(_rows[_r][0]))
+        let _key = "s" + String(_rows[_r][0])
+        let _show = StructGet(ml_show, _key)
         if _show != undefined {
             if _rows[_r][5] != "flat" {
-                if _text != "" { _text += ", " }
-                _text += _show[0] + " " + ml_fmt(_show, _rows[_r][4]) + " -> " + ml_fmt(_show, ml_value(_rows[_r], _E))
+                if _text != "" { _text += _sep }
+                _text += ml_show_label(_key) + " " + ml_fmt(_show, _rows[_r][4]) + " -> " + ml_fmt(_show, ml_value(_rows[_r], _E))
             }
         }
         _r += 1
     }
-    if _m == ml_scavenger { _text += ", crate rarity x" + ml_num(1 + ml_scav_rarity * ml_S(_E), 2) }
+    if _m == ml_scavenger {
+        _text += _sep + ml_t("crate rarity", "상자 희귀도", "箱子稀有度") + " x" + ml_num(1 + ml_scav_rarity * ml_S(_E), 2)
+    }
     return _text
 }
 
-ml_cost_text = func(_cost) {
+ml_cost_text = func(_cost, _sep) {
     let _text = ""
     let _k = 0
     while _k < ArrayLength(_cost) {
-        if _text != "" { _text += ", " }
+        if _text != "" { _text += _sep }
         _text += ml_item_name(_cost[_k][0]) + " x" + String(_cost[_k][1])
         _k += 1
     }
@@ -1127,6 +1192,11 @@ ml_cost_text = func(_cost) {
 ml_say = func(_text) {
     let _f = StructGet(ml_fn, "scr_draw_text_with_box")
     if _f != undefined { _f(_text) } else { ShowDebugMessage(_text) }
+}
+
+-- _title is short of materials (_missing: ml_missing's text)
+ml_say_needs = func(_title, _missing) {
+    ml_say(ml_t(_title + " needs " + _missing, _title + " 재료 부족: " + _missing, _title + " 缺少材料：" + _missing))
 }
 
 -- a message to act on: shown for 10 s (the game's own time is 190 frames)
@@ -1163,9 +1233,13 @@ ml_disarm = func() {
 }
 
 ml_label = func(_m, _id) {
-    let _text = "Reinforce " + ml_module_name(_m) + " to +" + String(ml_E[_m] + 1)
-    if ml_is_armed(_id, _m) { _text = "Confirm: r" + StringCopy(_text, 2, StringLength(_text) - 1) }
-    return _text
+    let _name = ml_module_name(_m)
+    let _to = "+" + String(ml_E[_m] + 1)
+    if ml_is_armed(_id, _m) {
+        return ml_t("Confirm: reinforce " + _name + " to " + _to, "확인: " + _name + " " + _to + " 강화",
+                    "确认：将" + _name + "强化至" + _to)
+    }
+    return ml_t("Reinforce " + _name + " to " + _to, _name + " " + _to + " 강화", "将" + _name + "强化至" + _to)
 }
 
 ml_clear_prompts = func() {
@@ -1263,7 +1337,7 @@ ml_use = func(_id, _player) {
     let _missing = ml_missing(_cost)
     if _missing != "" {
         ml_disarm()
-        ml_say(_title + " needs " + _missing)
+        ml_say_needs(_title, _missing)
         return
     }
     if !ml_is_armed(_id, _m) {
@@ -1271,7 +1345,11 @@ ml_use = func(_id, _player) {
         ml_armed_m = _m
         ml_armed_next = _next
         ml_armed_until = ml_tick + ml_arm_frames
-        ml_say(_title + ": " + ml_cost_text(_cost) + ". " + ml_stats(_m, _next) + ". Press again to confirm.")
+        let _price = ml_cost_text(_cost, ml_sep())
+        let _gain = ml_stats(_m, _next)
+        ml_say(ml_t(_title + ": " + _price + ". " + _gain + ". Press again to confirm.",
+                    _title + ": " + _price + ". " + _gain + ". 다시 누르면 강화합니다.",
+                    _title + "：" + _price + "。" + _gain + "。再按一次即可强化。"))
         return
     }
     ml_disarm()
@@ -1282,12 +1360,17 @@ ml_use = func(_id, _player) {
 -- bought.
 ml_buy = func(_m, _next, _cost) {
     let _title = ml_module_name(_m) + " +" + String(_next)
-    let _wrong = ml_pay(ml_pay_order(_cost), ml_kits[_m])
-    if _wrong != "" {
+    let _left = ml_pay(ml_pay_order(_cost), ml_kits[_m])
+    if _left != undefined {
         -- the count said yes but the game did not hand the items over: something else changes how
         -- items are counted or taken. Nothing is granted and what was taken goes back.
-        let _took = ml_cost_text(ml_paid)
-        let _text = _title + " was not bought. Move the material to your bag or stash: " + _wrong + "."
+        let _took = ml_cost_text(ml_paid, ", ")
+        let _item = ml_item_name(_left[0])
+        let _wrong = _item + ": " + String(_left[1]) + " of " + String(_left[2]) + " taken"
+        let _part = String(_left[1]) + "/" + String(_left[2])
+        let _text = ml_t(_title + " was not bought. Move the material to your bag or stash: " + _wrong + ".",
+                         _title + " 강화를 진행하지 못했습니다. 재료를 가방이나 보관함으로 옮기세요: " + _item + " (" + _part + "개 꺼냄).",
+                         _title + " 未能强化。请将材料移到背包或库存：" + _item + "（已取出" + _part + "）。")
         let _log = _title + " NOT bought: the materials did not come out as counted (" + _wrong + ")."
         if !ml_give_back() {
             -- not once more: every try would cost materials again
@@ -1296,9 +1379,13 @@ ml_buy = func(_m, _next, _cost) {
             ml_clear_prompts()
             ml_ui_all = true
             if StructGet(ml_fn, "inventory_add_item") == undefined {
-                _text = _title + " was not bought, and what was taken could not be given back: see the mod log."
+                _text = ml_t(_title + " was not bought, and what was taken could not be given back: see the mod log.",
+                             _title + " 강화를 진행하지 못했고, 꺼낸 재료를 돌려주지 못했습니다. 모드 로그를 확인하세요.",
+                             _title + " 未能强化，且已取出的材料无法归还。请查看模组日志。")
             } else {
-                _text = "Your bag is full: pick up the box at your feet BEFORE you leave the hideout, or its materials are lost. " + _text
+                _text = ml_t("Your bag is full: pick up the box at your feet BEFORE you leave the hideout, or its materials are lost. ",
+                             "가방이 가득 찼습니다. 기지를 떠나기 전에 발밑의 상자에서 재료를 챙기세요. 떠나면 사라집니다. ",
+                             "背包已满：离开地堡前请取走脚边箱子里的材料，否则会丢失。") + _text
             }
             _log += " Not all given back to the bag (" + _took + "): reinforcing is off until the next room or load; bonuses stay."
         } else {
@@ -1312,9 +1399,11 @@ ml_buy = func(_m, _next, _cost) {
     FileDataWrite("plus_" + String(_m), _next)
     ml_track_dirty = true      -- a tracked module's marks move on to the next reinforcement
     if _m == ml_storage { ml_add_page() }
-    ml_log(_title + " bought (" + ml_cost_text(_cost) + ")")
+    ml_log(_title + " bought (" + ml_cost_text(_cost, ", ") + ")")
     ml_refresh_active()
-    ml_say(ml_module_name(_m) + " reinforced to +" + String(_next) + ". " + ml_stats(_m, _next))
+    let _gain = ml_stats(_m, _next)
+    ml_say(ml_t(ml_module_name(_m) + " reinforced to +" + String(_next) + ". " + _gain, _title + " 강화 완료. " + _gain,
+                ml_module_name(_m) + "已强化至+" + String(_next) + "。" + _gain))
     return true
 }
 
@@ -1709,19 +1798,25 @@ ml_card_lines = func(_m, _E) {
     if _m == ml_storage {
         -- each reinforcement adds a page; E above the current is the page it adds
         let _pages = ml_api.variable_global_get("storage_slot_unlocked") + _E - ml_E[_m]
-        ArrayPush(_out, "Stash pages " + String(Min(_pages, ml_page_cap)) + " of " + String(ml_page_cap))
+        let _now = String(Min(_pages, ml_page_cap))
+        let _cap = String(ml_page_cap)
+        ArrayPush(_out, ml_t("Stash pages " + _now + " of " + _cap, "보관함 페이지 " + _now + "/" + _cap,
+                             "库存页 " + _now + "/" + _cap))
         return _out
     }
     let _rows = ml_table[_m].rows
     let _r = 0
     while _r < ArrayLength(_rows) {
-        let _show = StructGet(ml_show, "s" + String(_rows[_r][0]))
+        let _key = "s" + String(_rows[_r][0])
+        let _show = StructGet(ml_show, _key)
         if _show != undefined {
-            if _rows[_r][5] != "flat" { ArrayPush(_out, _show[0] + " " + ml_fmt(_show, ml_value(_rows[_r], _E))) }
+            if _rows[_r][5] != "flat" { ArrayPush(_out, ml_show_label(_key) + " " + ml_fmt(_show, ml_value(_rows[_r], _E))) }
         }
         _r += 1
     }
-    if _m == ml_scavenger { ArrayPush(_out, "Crate rarity x" + ml_num(1 + ml_scav_rarity * ml_S(_E), 2)) }
+    if _m == ml_scavenger {
+        ArrayPush(_out, ml_t("Crate rarity", "상자 희귀도", "箱子稀有度") + " x" + ml_num(1 + ml_scav_rarity * ml_S(_E), 2))
+    }
     return _out
 }
 
@@ -1851,7 +1946,8 @@ ml_card_build = func(_m, _W, _H) {
     -- Track sits left of it, as the game places its Track left of Upgrade (ux_site_rect "site track")
     let _tlabel = _lget("ui.base_track")
     let _trect = ml_ui_track_rect(_rect, _tlabel)
-    let _sig = String(_W) + "|" + String(_H) + "|" + _label + "|" + _now_title + "|" + _next_title + "|" + _stext
+    -- the language too: the game's own part of the card (name, description) is not in the text below
+    let _sig = LanguageGetCurrent() + "|" + String(_W) + "|" + String(_H) + "|" + _label + "|" + _now_title + "|" + _next_title + "|" + _stext
     if _rect != undefined { _sig += "|" + String(_rect[0]) }
     if _trect != undefined { _sig += "|" + _tlabel + "|" + String(_trect[0]) }
     _k = 0
@@ -2052,7 +2148,7 @@ ml_ui_buy = func(_rev) {
     let _missing = ml_missing(_cost)
     if _missing != "" {
         -- as the game's Upgrade does when something is short: say what
-        ml_say(ml_module_name(_hit) + " +" + String(_next) + " needs " + _missing)
+        ml_say_needs(ml_module_name(_hit) + " +" + String(_next), _missing)
         return
     }
     if !ml_ui_cards[_hit].mrCan {
@@ -2293,11 +2389,18 @@ ml_on_base_changed = func(_a, _b, _c) {
     }
 }
 
+-- the player picked another language: the cards and the [F] rows are made again
+ml_on_language = func(_language) {
+    ml_next_prompts = 0
+    ml_ui_all = true
+}
+
 EventAssignFunction("enter_hub", ml_on_enter_hub)
 EventAssignFunction("player_spawn", ml_on_player_spawn)
 EventAssignFunction("base_module_built", ml_on_base_changed)
 EventAssignFunction("base_module_upgraded", ml_on_base_changed)
 EventAssignFunction("base_module_uninstalled", ml_on_base_changed)
+EventAssignFunction("language_changed", ml_on_language)
 -- the mods are reloaded or this mod is turned off: the build screen goes back to the game's
 EventAssignFunction("mod_unload", func() {
     ml_ui_restore()

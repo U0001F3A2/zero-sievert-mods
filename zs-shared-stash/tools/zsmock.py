@@ -367,8 +367,12 @@ class Session:
 
 
 class Machine:
-    def __init__(self, name, session, bag_cells=88, strict_and_or=False):
+    def __init__(self, name, session, bag_cells=88, strict_and_or=False, lang="english"):
         self.name = name
+        self.lang = lang  # LanguageGetCurrent; set_lang() changes it
+        self.item_names = {}  # ItemSetName
+        self.item_descs = {}  # ItemSetDescription
+        self.widths = []  # (text, font) of every StringWidth
         self.session = None
         session.add(self)
         self.co_slot = 0
@@ -457,6 +461,11 @@ class Machine:
         fn = self.events.get(event)
         if fn is not None:
             self.env.call(fn, *args)
+
+    def set_lang(self, lang):
+        """The player picks another language in the settings."""
+        self.lang = lang
+        self.fire("language_changed", lang)
 
     def log(self, text):
         self.logs.append(text)
@@ -767,7 +776,7 @@ class Machine:
             return ITEMS[i][3]
 
         def b_ItemGetName(env, i):
-            return "Name of " + i
+            return m.item_names.get(i, "Name of " + i)
 
         def b_ItemGetSprite(env, i, where="inventory"):
             return float(100 + sorted(ITEMS).index(i)) if i in ITEMS else -1.0
@@ -982,7 +991,16 @@ class Machine:
         def b_ItemDragGet(env):
             return m.drag
 
+        def b_ItemSetName(env, i, v):
+            assert isinstance(v, str) and b_ItemExists(env, i), (i, v)
+            m.item_names[i] = v
+
+        def b_ItemSetDescription(env, i, v):
+            assert isinstance(v, str) and b_ItemExists(env, i), (i, v)
+            m.item_descs[i] = v
+
         def b_StringWidth(env, t, scale=1):
+            m.widths.append((t, m.font))
             return float(len(t) * 8 * scale)
 
         def b_PointDistance(env, x1, y1, x2, y2):
@@ -1114,6 +1132,7 @@ class Machine:
             "DrawSetFont": b_DrawSetFont,
             "DrawResetFont": b_DrawResetFont,
             "SpriteGet": b_SpriteGet,
+            "LanguageGetCurrent": lambda env: m.lang,
             "LanguageAddStrings": lambda env, lang, path: 1.0,
             "ItemActionAdd": b_ItemActionAdd,
             "ItemActionRemove": b_ItemActionRemove,
@@ -1127,8 +1146,8 @@ class Machine:
             "InventoryGetItems": b_InventoryGetItems,
             "InventoryRemove": b_InventoryRemove,
             "ItemCreate": b_ItemCreate,
-            "ItemSetName": lambda env, i, v: None,
-            "ItemSetDescription": lambda env, i, v: None,
+            "ItemSetName": b_ItemSetName,
+            "ItemSetDescription": b_ItemSetDescription,
             "ItemSetWeight": lambda env, i, v: None,
             "ItemSetPriceValue": lambda env, i, v: None,
             "ItemSetStackLimit": lambda env, i, v: None,

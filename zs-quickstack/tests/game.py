@@ -88,14 +88,14 @@ class Method:
 class Game:
     """Only local calls exist. Unmocked APIs (including networking) fail immediately."""
 
-    def __init__(self, inventory, pages, version=5, bridge=True, missing=()):
+    def __init__(self, inventory, pages, version=5, bridge=True, missing=(), lang="english"):
         self.bag, self.pages = inventory, pages
         self.limits = {"gun": 1, "case": 1, "bbox": 1, "vest": 1}
         self.categories = {"gun": "weapon", "case": "container", "bbox": "container"}
         self.sizes, self.guns, self.needs, self.data, self.events = {}, {}, {}, {}, {}
         self.unknown, self.quest = set(), set()
         self.hub, self.player, self.open = True, True, False
-        self.lang = "english"
+        self.lang = lang
         self.pressed = self.down = False
         self.notices, self.logs, self.writes, self.removes, self.adds = [], [], [], [], []
         self.reject_writes, self.reject_removes = set(), set()
@@ -259,6 +259,21 @@ class Game:
         data.setdefault("__r3b", {})[corner] = [key, colour, scale]
         return True
 
+    def switch(self, lang):
+        """The player picks another language in the settings."""
+        self.lang = lang
+        self.events["language_changed"](lang)
+
+    def action_add(self, action, match):
+        if (action, match) not in self.actions:      # adding it again changes nothing
+            self.actions.append((action, match))
+        return True
+
+    def action_remove(self, action, match):
+        if (action, match) in self.actions:
+            self.actions.remove((action, match))
+        return True
+
     def choose(self, loot):
         """Pick this mod's row of the item's menu."""
         self.events["item_action"](loot, self.actions[0][0])
@@ -298,7 +313,7 @@ class Game:
             "IsArray": lambda a: isinstance(a, list), "IsString": lambda a: isinstance(a, str),
             "IsStruct": lambda a: isinstance(a, dict),
             "IsNumber": lambda a: type(a) in (int, float),
-            "ItemActionAdd": lambda a, m: self.actions.append((a, m)),
+            "ItemActionAdd": self.action_add, "ItemActionRemove": self.action_remove,
             "SpriteCreateFromPixels": lambda k, w, h, f, x, y: self.sprites.update({k: (w, h, f)}),
             "LootGetData": lambda l, k: (l.get("mod_data") or {}).get(k),
             "LootSetData": self.set_data, "LootSetBadge": self.set_badge,

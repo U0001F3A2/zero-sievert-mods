@@ -4,6 +4,7 @@ short-circuiting, and with both sides always evaluated (the game's Catspeak may 
 import math
 import os
 import random
+import re
 import sys
 import unittest
 
@@ -1293,7 +1294,288 @@ class FieldScrapTests(Base):
 
     def test_the_load_line_names_the_version(self):
         g = self.game()
-        self.assertTrue(any(l.endswith("loaded v0.5.0") for l in g.logs), g.logs)
+        self.assertTrue(any(l.endswith("loaded v0.5.1") for l in g.logs), g.logs)
+
+
+# The player's texts in each language: the names the game gives the items, then what each scene in
+# LanguageTests.scenes shows. "corean" is the mod Vanilla Korean Translation Revision.
+KO_NAMES = {"ak74": "AK-74", "pm": "권총", "gun_none": "장난감 총", "canned_meat": "고기 통조림",
+            "mod_scope_pso": "조준경", "mod_mag_ak_30": "탄창", "ammo_545x39": "소총탄",
+            "scrap_weapon": "무기 폐기물", "scrap_material": "자재 폐기물", "scrap_food": "음식 폐기물"}
+ZH_NAMES = {"ak74": "AK-74", "pm": "手枪", "gun_none": "玩具枪", "canned_meat": "肉罐头",
+            "mod_scope_pso": "瞄具", "mod_mag_ak_30": "弹匣", "ammo_545x39": "步枪弹",
+            "scrap_weapon": "枪械废料", "scrap_material": "废料", "scrap_food": "食物废料"}
+EN_NAMES = {"ak74": "AK-74", "pm": "PM", "gun_none": "Toy gun", "canned_meat": "Canned meat",
+            "mod_scope_pso": "PSO", "mod_mag_ak_30": "AK magazine", "ammo_545x39": "5.45x39",
+            "scrap_weapon": "Scrap weapon", "scrap_material": "Scrap material", "scrap_food": "Scrap food"}
+EN = {
+    "row": "Scrap with parts",
+    "plain": "Scrapped AK-74: +69 Scrap weapon, and its 2 parts and 30 rounds back.",
+    "one part": "Scrapped AK-74: +69 Scrap weapon, and its 1 part back.",
+    "rounds": "Scrapped AK-74: +69 Scrap weapon, and its 30 rounds back.",
+    "bare": "Scrapped AK-74: +69 Scrap weapon.",
+    "stack": "Scrapped 4 Canned meat: +24 Scrap food.",
+    "all": "Scrapped AK-74 and its 2 parts: +69 Scrap weapon and 5 Scrap material, and its 30 rounds back.",
+    "all, one part": "Scrapped AK-74 and its 1 part: +69 Scrap weapon and 4 Scrap material.",
+    "later": "Scrapped AK-74: +69 Scrap weapon. The rest comes once your bag has room (inventory closed).",
+    "some given": "Some items from your scrapping are in your bag now; the rest still don't fit.",
+    "given": "Items from your scrapping are in your bag now.",
+    "no room": "Not enough room in your bag for 69 Scrap weapon.",
+    "trader": "Only items you carry or find in a raid can be scrapped: not a trader's or the stash's.",
+    "guest": "In co-op only the host scraps items in containers: move it to your bag first.",
+    "gun stack": "Scrap one gun at a time: split the stack first.",
+    "protected": "AK-74 is protected from scrapping.",
+    "no scrap": "Toy gun can't be scrapped.",
+    "no scrap item": "AK-74 can't be scrapped: the game has no scrap item for it.",
+    "no amount": "AK-74 can't be scrapped: the game gives no amount for it.",
+    "not taken": "AK-74 can't be taken from there: move it to your bag first.",
+    "hideout": "In the hideout the game's own Scrap works: open the menu again.",
+    "off": "Field Scrap is off: the game's function scrap_get_item was not found.",
+    "no list": "Field Scrap is off: the game's item list could not be read.",
+}
+KO = {
+    "row": "부착물까지 스크랩",
+    "plain": "AK-74 폐기 완료. 무기 폐기물 69개를 얻었습니다. 부착물 2개와 탄약 30발도 돌려받았습니다.",
+    "one part": "AK-74 폐기 완료. 무기 폐기물 69개를 얻었습니다. 부착물 1개도 돌려받았습니다.",
+    "rounds": "AK-74 폐기 완료. 무기 폐기물 69개를 얻었습니다. 탄약 30발도 돌려받았습니다.",
+    "bare": "AK-74 폐기 완료. 무기 폐기물 69개를 얻었습니다.",
+    "stack": "고기 통조림 4개 폐기 완료. 음식 폐기물 24개를 얻었습니다.",
+    "all": "AK-74 및 부착물 2개 폐기 완료. 무기 폐기물 69개, 자재 폐기물 5개를 얻었습니다. 탄약 30발도 돌려받았습니다.",
+    "all, one part": "AK-74 및 부착물 1개 폐기 완료. 무기 폐기물 69개, 자재 폐기물 4개를 얻었습니다.",
+    "later": "AK-74 폐기 완료. 무기 폐기물 69개를 얻었습니다. 나머지는 소지품 화면을 닫고 가방에 공간이 생기면 들어옵니다.",
+    "some given": "폐기로 얻은 물품 일부를 가방에 넣었습니다. 나머지는 아직 공간이 부족합니다.",
+    "given": "폐기로 얻은 물품을 가방에 넣었습니다.",
+    "no room": "가방 공간이 부족합니다: 무기 폐기물 69개",
+    "trader": "소지하거나 레이드에서 찾은 물품만 폐기할 수 있습니다. 상인과 보관함의 물품은 폐기할 수 없습니다.",
+    "guest": "협동에서는 호스트만 컨테이너 안의 물품을 폐기할 수 있습니다. 먼저 가방으로 옮기세요.",
+    "gun stack": "총기는 한 번에 하나만 폐기할 수 있습니다. 먼저 스택을 나누세요.",
+    "protected": "AK-74: 폐기되지 않도록 보호된 물품입니다.",
+    "no scrap": "장난감 총: 폐기할 수 없는 물품입니다.",
+    "no scrap item": "AK-74: 해당하는 폐기물이 게임에 없어 폐기할 수 없습니다.",
+    "no amount": "AK-74: 폐기물 수량이 정해져 있지 않아 폐기할 수 없습니다.",
+    "not taken": "AK-74: 여기서는 꺼낼 수 없습니다. 먼저 가방으로 옮기세요.",
+    "hideout": "기지에서는 게임의 기본 스크랩을 사용합니다. 메뉴를 다시 여세요.",
+    "off": "Field Scrap이 꺼져 있습니다: 필요한 게임 기능을 찾지 못했습니다. 자세한 내용은 mod_logs/field_scrap.log에 있습니다.",
+    "no list": "Field Scrap이 꺼져 있습니다: 게임의 물품 목록을 읽지 못했습니다.",
+}
+ZH = {
+    "row": "连同配件分解",
+    "plain": "已分解AK-74，获得69个枪械废料，并退回2个配件和30发弹药。",
+    "one part": "已分解AK-74，获得69个枪械废料，并退回1个配件。",
+    "rounds": "已分解AK-74，获得69个枪械废料，并退回30发弹药。",
+    "bare": "已分解AK-74，获得69个枪械废料。",
+    "stack": "已分解4个肉罐头，获得24个食物废料。",
+    "all": "已分解AK-74和2个配件，获得69个枪械废料和5个废料，并退回30发弹药。",
+    "all, one part": "已分解AK-74和1个配件，获得69个枪械废料和4个废料。",
+    "later": "已分解AK-74，获得69个枪械废料。其余物品会在关闭物品栏且背包有空间后放入。",
+    "some given": "分解所得的部分物品已放入背包，其余的仍然放不下。",
+    "given": "分解所得的物品已放入背包。",
+    "no room": "背包空间不足，放不下69个枪械废料。",
+    "trader": "只能分解自己携带或在突袭中找到的物品，商人和库存中的物品不能分解。",
+    "guest": "合作中只有主机能分解容器里的物品：请先移到背包。",
+    "gun stack": "一次只能分解一把枪：请先分开。",
+    "protected": "AK-74已受保护，无法分解。",
+    "no scrap": "玩具枪无法分解。",
+    "no scrap item": "AK-74无法分解：游戏中没有对应的废料。",
+    "no amount": "AK-74无法分解：游戏没有给出废料数量。",
+    "not taken": "无法从那里取出AK-74：请先移到背包。",
+    "hideout": "在地堡中请使用游戏自带的分解：请重新打开菜单。",
+    "off": "Field Scrap已关闭：找不到所需的游戏功能。详情见mod_logs/field_scrap.log。",
+    "no list": "Field Scrap已关闭：无法读取游戏的物品列表。",
+}
+TEXTS = {"english": (EN_NAMES, EN), "german": (EN_NAMES, EN), "korean": (KO_NAMES, KO), "corean": (KO_NAMES, KO),
+         "chinese_simplified": (ZH_NAMES, ZH)}
+
+
+class LanguageTests(Base):
+    def lang_raid(self, lang, **kw):
+        g = self.game(lang=lang, **kw)
+        g.names = dict(TEXTS[lang][0])
+        g.enter_raid()
+        return g
+
+    def crate(self, g, loot):
+        loot["placement"] = "other inventory"
+        g.open_inventory(container=[loot])
+        return loot
+
+    def scenes(self, lang):
+        """Every notice the mod can show, and its own menu row: {scene: text}."""
+        out = {}
+        logs = []
+        both = {"scope": "mod_scope_pso", "magazine": "mod_mag_ak_30"}
+        one = {"scope": "mod_scope_pso"}
+
+        def last(g, scene, n=1):
+            self.assertEqual(len(g.notices), n, (scene, g.notices))
+            self.ok(g)
+            out[scene] = g.notices[-1]
+            logs.extend(g.logs)
+
+        g = self.lang_raid(lang)
+        row = g.loot_action_get_array(gun("ak74"))[1]
+        out["row"] = row
+        for scene, loot, action in (
+                ("plain", gun("ak74", ammo_q=30, mods=both), "Scrap"), ("one part", gun("ak74", mods=one), "Scrap"),
+                ("rounds", gun("ak74", ammo_q=30), "Scrap"), ("bare", gun("ak74"), "Scrap"),
+                ("stack", loot_of("canned_meat", quantity=4), "Scrap"),
+                ("all", gun("ak74", ammo_q=30, mods=both), row), ("all, one part", gun("ak74", mods=one), row),
+                ("gun stack", gun("pm", quantity=2), "Scrap"), ("no scrap", gun("gun_none"), row)):
+            g = self.lang_raid(lang)
+            g.bag.append(loot)
+            g.open_inventory()
+            self.assertTrue(g.pick(loot, action), scene)
+            last(g, scene)
+
+        g = self.lang_raid(lang)
+        g.bag_cells = 2
+        self.scrap(g, self.crate(g, gun("ak74", ammo_q=100)))
+        last(g, "later")
+        g.close_inventory()
+        g.bag_cells = 3
+        g.step(1)
+        last(g, "some given", 2)
+        g.bag_cells = 10
+        g.step(1)
+        last(g, "given", 3)
+
+        g = self.lang_raid(lang)
+        g.bag_cells = 1
+        self.scrap(g, self.crate(g, gun("ak74")))
+        last(g, "no room")
+        g = self.lang_raid(lang)
+        t = gun("ak74", placement="sell inventory")
+        g.tables["sell inventory"].append(t)
+        g.open_inventory()
+        self.scrap(g, t)
+        last(g, "trader")
+        g = self.lang_raid(lang)
+        g.coop_active, g.coop_host = True, False
+        self.scrap(g, self.crate(g, gun("ak74")))
+        last(g, "guest")
+        g = self.lang_raid(lang)
+        g.take_refuses = True
+        self.scrap(g, self.crate(g, gun("ak74")))
+        last(g, "not taken")
+        g = self.lang_raid(lang)
+        ak = self.crate(g, gun("ak74"))
+        ak["fs_scrap_protected"] = True
+        self.scrap(g, ak)
+        last(g, "protected")
+        for scene, fn, value in (("no scrap item", "scrap_get_item", "none"),
+                                 ("no amount", "scrap_get_quantity", None)):
+            g = self.game(lang=lang)
+            g.names = dict(TEXTS[lang][0])
+            g.G[fn] = fsmock.GmlMethod(lambda *a, v=value: v, fn)
+            g.enter_raid()
+            self.scrap(g, self.crate(g, gun("ak74")))
+            last(g, scene)
+
+        g = self.lang_raid(lang, missing_fns=("ux_confirm_open",))
+        g.room = "r_hub"
+        self.scrap(g, self.crate(g, gun("ak74")))
+        last(g, "hideout")
+        last(self.lang_raid(lang, missing_fns=("scrap_get_item",)), "off")
+        g = self.game(lang=lang)
+        g.G["item_data"] = 0.0
+        g.enter_raid()
+        last(g, "no list")
+        return out, logs
+
+    def test_every_text_is_in_the_players_language(self):
+        for lang, (_names, want) in TEXTS.items():
+            got, logs = self.scenes(lang)
+            self.assertEqual(got, want, lang)
+            if want is EN:
+                continue
+            for scene, text in got.items():
+                plain = re.sub(r"Field Scrap|mod_logs/field_scrap\.log|AK-74", "", text)
+                self.assertIsNone(re.search("[A-Za-z]", plain), (lang, scene, text))
+                other = "[\u4e00-\u9fff]" if want is KO else "[\uac00-\ud7a3]"
+                self.assertIsNone(re.search(other, text), (lang, scene, text))
+            # the log stays English: only the names the game gives are in the player's language
+            for line in logs:
+                for name in sorted(_names.values(), key=len, reverse=True):
+                    line = line.replace(name, "")
+                self.assertTrue(line.isascii(), (lang, line))
+
+    def test_the_texts_have_the_same_scenes_and_keep_their_numbers(self):
+        for lang, (_names, want) in TEXTS.items():
+            self.assertEqual(want.keys(), EN.keys(), lang)
+            for scene in EN:
+                self.assertEqual(sorted(re.findall(r"\d+", want[scene])), sorted(re.findall(r"\d+", EN[scene])),
+                                 (lang, scene))
+
+    def parts_rows(self, g):
+        return [(a, m) for a, m, _c in g.actions if a != "Scrap"]
+
+    def test_a_language_switch_renames_the_parts_row_and_only_it(self):
+        g = self.lang_raid("english")
+        before = mine(g)
+        for lang in ("korean", "corean", "chinese_simplified", "german", "corean", "english"):
+            g.set_language(lang)
+            g.names = dict(TEXTS[lang][0])
+            row = TEXTS[lang][1]["row"]
+            self.assertEqual(self.parts_rows(g), [(row, "category:weapon")], lang)
+            self.assertEqual(g.loot_action_get_array(gun("ak74")), ["Scrap", row], lang)
+            self.assertEqual(mine(g), before)          # the row shared with the game keeps its name
+            ak = gun("ak74", mods={"scope": "mod_scope_pso"})
+            g.bag.append(ak)
+            g.open_inventory()
+            self.assertTrue(g.pick(ak, row))
+            self.assertNotIn(ak, g.bag)
+            self.assertEqual(g.notices[-1], TEXTS[lang][1]["all, one part"])
+            self.assertEqual(g.count("mod_scope_pso"), 0)
+            g.close_inventory()
+            g.bag = []
+        self.ok(g)
+
+    def test_a_switch_between_languages_with_the_same_text_touches_no_row(self):
+        g = self.lang_raid("korean")
+        scans = g.action_scans
+        g.set_language("corean")
+        self.assertEqual(g.action_scans, scans)
+        self.ok(g)
+
+    def test_a_switch_in_the_hideout_adds_no_row_and_the_next_raid_has_the_new_one(self):
+        g = self.lang_raid("korean")
+        g.enter_hub()
+        self.assertEqual(g.actions, [])                # removed under the name it was added with
+        g.set_language("english")
+        self.assertEqual(g.actions, [])
+        g.enter_raid()
+        self.assertEqual(self.parts_rows(g), [(ALL, "category:weapon")])
+        g.set_language("corean")
+        g.enter_hub()
+        self.assertEqual(g.actions, [])
+        self.ok(g)
+
+    def test_a_menu_open_during_the_switch_still_answers(self):
+        for name in (EN["row"], KO["row"], ZH["row"]):
+            for lang in TEXTS:
+                g = self.lang_raid(lang)
+                ak = gun("ak74", mods={"scope": "mod_scope_pso"})
+                g.bag.append(ak)
+                g.open_inventory()
+                g.fire("item_action", ak, name)
+                self.assertNotIn(ak, g.bag)
+                self.assertEqual(g.count("mod_scope_pso"), 0, (name, lang))   # scrapped with the gun
+                self.ok(g)
+
+    def test_long_names_fit_the_notices(self):
+        for lang in TEXTS:
+            for action, n in (("Scrap", 93), (TEXTS[lang][1]["row"], 60)):
+                g = self.lang_raid(lang)
+                g.names["ak74"] = "A" * n
+                g.bag_cells = 2
+                ak = self.crate(g, gun("ak74", ammo_q=30, mods={"scope": "mod_scope_pso", "magazine": "mod_mag_ak_30"}))
+                self.assertTrue(g.pick(ak, action))
+                self.assertEqual(len(g.notices), 1)
+                self.ok(g)                             # no notice over 200 characters
+
+
+class LanguageNoShortCircuit(LanguageTests):
+    STRICT = True
 
 
 class NoShortCircuit(FieldScrapTests):

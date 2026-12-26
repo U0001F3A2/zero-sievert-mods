@@ -10,6 +10,7 @@ These prove the mod's logic against the model, not the model against the game.
 
 import math
 import os
+import re
 import subprocess
 import sys
 import traceback
@@ -2518,6 +2519,287 @@ def t_track_enter_on_its_way_when_cleanup_fails_too():
     g.step(6)
     assert g.mod("ml_track_ok") is False
     assert g.files.get("plus_%d" % GYM) == 1.0 and g.files.get("track_%d" % GYM) == 1, g.files
+
+
+# ---------------------------------------------------------------------------------------------
+# Korean and Simplified Chinese: the language is LanguageGetCurrent()'s now, chosen when a text is shown
+KOREAN = ("korean", "corean")
+CHINESE = "chinese_simplified"
+LOCALIZED = KOREAN + (CHINESE,)
+HANGUL = re.compile("[\uac00-\ud7a3]")
+HANZI = re.compile("[\u4e00-\u9fff]")
+SHORT_OF = {i: 0 for i in MATERIALS}
+
+
+def in_language(text, lang):
+    """The text is in that language: its script, not the other one's, and no Latin word but the game's own Lv / kg."""
+    own, other = (HANGUL, HANZI) if lang in KOREAN else (HANZI, HANGUL)
+    latin = [w for w in re.findall("[A-Za-z]{2,}", text) if w not in ("Lv", "kg")]
+    assert own.search(text) and not other.search(text) and latin == [], (lang, text)
+
+
+def mod_texts(g):
+    """What the mod wrote on the card and its buttons now."""
+    kind, lay = g.drawn
+    assert kind == "mod", g.drawn
+    out = [g.button_drawn[0]]
+    for p in lay["panels"]:
+        out += [p["title"]] + p["lines"] + ["".join(r) for r in p["rows"]]
+    return out + ([g.toggle_drawn[3]] if g.toggle_drawn else []) + lay["short_rows"]
+
+
+def t_lang_every_card_and_notice_is_in_the_language():
+    for lang in LOCALIZED:
+        for E in (0, 2):
+            Es = {m: E for m in range(1, 13)}
+            if E:
+                Es[STORAGE] = 0
+            for items in (RICH, SHORT_OF):
+                g = ui_setup(E=Es, installed=ALL_IN, items=items, language=lang)
+                for m in range(1, 13):
+                    show(g, m)
+                    for text in mod_texts(g):
+                        in_language(text, lang)
+                    n = len(g.toasts)
+                    click(g)
+                    assert len(g.toasts) == n + 1, (m, g.toasts[n:])
+                    in_language(g.toasts[-1], lang)
+                    assert "+%d" % (Es[m] + 1) in g.toasts[-1], g.toasts[-1]
+                    g.close_site()
+                    g.step(2)
+                quiet(g)
+
+
+def t_lang_every_row_and_its_notices_are_in_the_language():
+    for lang in LOCALIZED:
+        g = setup(installed=ALL_IN, language=lang)
+        g.step(31)
+        for m in range(1, 13):
+            k = "mr_slot_%d" % slot_of(g, m)
+            in_language(g.rows()[k], lang)
+            g.press(k)
+            in_language(g.toasts[-1], lang)
+            assert len(g.toasts[-1]) <= 200, g.toasts[-1]
+            for item, q in cost(m, 1):
+                assert "%s x%d" % (g.item_name(item), q) in g.toasts[-1], g.toasts[-1]
+            g.step(31)
+            in_language(g.rows()[k], lang)
+            g.press(k)
+            in_language(g.toasts[-1], lang)
+            g.step(1)
+        assert all(g.files["plus_%d" % m] == 1 for m in range(1, 13))
+        quiet(g)
+
+
+WORDS = {
+    "ko": dict(row="체육관 +1 강화", armed="확인: 체육관 +1 강화", needs="체육관 +1 재료 부족: 고철 0/5, 덕트 테이프 0/3, 가스관 0/5",
+               ask="체육관 +1: 고철 x5, 덕트 테이프 x3, 가스관 x5. 휴대 무게로 인한 피로 x0.5 -> x0.35, "
+                   "지구력 +20 -> +27.5, 최대 휴대 무게 +6 kg -> +8.2 kg. 다시 누르면 강화합니다.",
+               done="체육관 +1 강화 완료. 휴대 무게로 인한 피로 x0.5 -> x0.35, "
+                    "지구력 +20 -> +27.5, 최대 휴대 무게 +6 kg -> +8.2 kg",
+               pages="보관함 +1 강화 완료. 보관함 페이지 +1 (현재 13/14)",
+               crate="상자 희귀도 x1.19", now="현재: Lv 2", nxt="다음 레벨: 2 +1", button="강화 (Lv 2 +1)", track="추적",
+               lines=["휴대 무게로 인한 피로 x0.35", "지구력 +27.5", "최대 휴대 무게 +8.2 kg"],
+               store=["보관함 페이지 12/14", "보관함 페이지 13/14"], short="부족: 고철, 덕트 테이프, 가스관"),
+    "zh": dict(row="将健身房强化至+1", armed="确认：将健身房强化至+1", needs="健身房 +1 缺少材料：废金属 0/5、胶带 0/3、煤气管 0/5",
+               ask="健身房 +1：废金属 x5、胶带 x3、煤气管 x5。负重疲劳 x0.5 -> x0.35，"
+                   "耐力上限 +20 -> +27.5，负重上限 +6 kg -> +8.2 kg。再按一次即可强化。",
+               done="健身房已强化至+1。负重疲劳 x0.5 -> x0.35，耐力上限 +20 -> +27.5，负重上限 +6 kg -> +8.2 kg",
+               pages="仓库已强化至+1。库存页 +1（当前13/14）",
+               crate="箱子稀有度 x1.19", now="当前：2级", nxt="下一级：2 +1", button="升级 (2级 +1)", track="追踪",
+               lines=["负重疲劳 x0.35", "耐力上限 +27.5", "负重上限 +8.2 kg"],
+               store=["库存页 12/14", "库存页 13/14"], short="缺少：废金属, 胶带, 煤气管"),
+}
+
+
+def words(lang):
+    return WORDS["ko" if lang in KOREAN else "zh"]
+
+
+def t_lang_exact_texts():
+    for lang in LOCALIZED:
+        w = words(lang)
+        g = setup(language=lang, items=SHORT_OF)
+        g.step(31)
+        assert g.rows()["mr_slot_4"] == w["row"], g.rows()
+        g.press("mr_slot_4")
+        assert g.toasts[-1] == w["needs"], g.toasts
+        g = setup(language=lang)
+        g.press("mr_slot_4")
+        assert g.toasts[-1] == w["ask"], g.toasts
+        g.step(31)
+        assert g.rows()["mr_slot_4"] == w["armed"], g.rows()
+        g.press("mr_slot_4")
+        assert g.toasts[-1] == w["done"], g.toasts
+        buy(g, STORAGE)
+        assert g.toasts[-1] == w["pages"], g.toasts
+        g.step(31)
+        g.press("mr_slot_%d" % slot_of(g, SCAVENGER))
+        assert w["crate"] in g.toasts[-1], g.toasts[-1]
+        g = ui_setup(language=lang, items=SHORT_OF)
+        _k, lay = show(g, GYM)
+        assert [p["title"] for p in lay["panels"]] == [w["now"], w["nxt"]], lay["panels"]
+        assert lay["panels"][1]["lines"] == w["lines"], lay["panels"][1]
+        assert lay["short"] == w["short"], lay["short"]
+        assert g.button_drawn[0] == w["button"] and g.toggle_drawn[3] == w["track"], (g.button_drawn, g.toggle_drawn)
+        g.close_site()
+        g.step(2)
+        _k, lay = show(g, STORAGE)
+        assert [p["lines"][0] for p in lay["panels"]] == w["store"], lay["panels"]
+        g.close_site()
+        g.step(2)
+        _k, lay = show(g, SCAVENGER)
+        assert lay["panels"][1]["lines"][-1] == w["crate"], lay["panels"]
+        quiet(g)
+
+
+def t_lang_other_languages_and_unknown_ones_are_english():
+    base = {}
+    for lang in ("english", "german", "japanese", "chinese_traditional"):
+        g = setup(language=lang)
+        g.step(31)
+        g.press("mr_slot_4")
+        got = [g.rows()["mr_slot_4"], g.toasts[-1]]
+        g.press("mr_slot_4")
+        got.append(g.toasts[-1])
+        g = ui_setup(language=lang)
+        for m in HUB7.values():
+            show(g, m)
+            got += mod_texts(g)
+            g.close_site()
+            g.step(2)
+        base.setdefault("english", got)
+        assert got == base["english"], (lang, got)
+    assert base["english"][0] == "Reinforce Gym to +1"
+    assert "Press again to confirm." in base["english"][1]
+
+
+def t_lang_every_label_has_every_language():
+    g = setup()
+    table = g.mod("ml_show")
+    for name, lang in (("ml_show_ko", "korean"), ("ml_show_zh", CHINESE)):
+        other = g.mod(name)
+        assert set(other) == set(table), (name, set(other) ^ set(table))
+        for text in other.values():
+            in_language(text, lang)
+    for name, lang in (("ml_names_ko", "korean"), ("ml_names_zh", CHINESE)):
+        names = g.mod(name)
+        assert len(names) == 13 and names[0] == "", names
+        for text in names[1:]:
+            in_language(text, lang)
+    for lang in LOCALIZED:
+        g = setup(missing_fns=("base_module_get_name",), installed=ALL_IN, language=lang)
+        g.step(31)
+        for text in g.rows().values():
+            in_language(text, lang)
+
+
+def t_lang_failed_payment_notices():
+    for lang in LOCALIZED:
+        g = setup(short_removal=True, language=lang)                 # given back
+        buy(g, STORAGE)
+        first = g.toasts[-1]
+        in_language(first, lang)
+        assert re.search(r"\d/\d", first), first
+        assert any("NOT bought: the materials did not come out as counted (" in x and " taken)" in x for x in g.logs), g.logs
+        g = setup(case_hook="callers", bag_room=0, language=lang)    # the bag is full
+        need = in_cases(g, GYM, 1)
+        g.items[need[0][0]], g.cased[need[0][0]] = 1, need[0][1] - 1
+        buy(g, GYM)
+        assert g.floor == {need[0][0]: 1}
+        full = g.toasts[-1]
+        in_language(full, lang)
+        assert len(full) <= 200 and "%s" % g.item_name(need[0][0]) in full, full
+        g = setup(missing_fns=("crafting_remove_raw_materials", "inventory_add_item"), short_removal=True,
+                  language=lang)                                     # nothing to give it back with
+        buy(g, GYM)
+        in_language(g.toasts[-1], lang)
+        assert len({first, full, g.toasts[-1]}) == 3
+        quiet(g)
+
+
+def t_lang_change_renames_the_rows():
+    g = setup(items=RICH)
+    g.step(31)
+    assert g.rows()["mr_slot_4"] == "Reinforce Gym to +1"
+    g.step(3)
+    for lang in LOCALIZED + ("english",):
+        g.set_language(lang)
+        g.step(2)                                                    # at once, not at the next half second
+        want = "Reinforce Gym to +1" if lang == "english" else words(lang)["row"]
+        assert g.rows()["mr_slot_4"] == want, (lang, g.rows())
+        assert len(g.rows()) == 7
+    quiet(g)
+
+
+def t_lang_change_lays_out_the_open_card_again():
+    g = ui_setup()
+    show(g, GYM)
+    track_click(g)
+    prior = "english"
+    for lang in LOCALIZED + ("english",):                            # korean -> corean too: the game's own part differs
+        rev = g.site["button"]["rev"]
+        g.set_language(lang)
+        g.step(3)
+        assert g.site["button"]["rev"] != rev, (prior, lang)
+        texts = mod_texts(g)
+        if lang == "english":
+            assert texts[0] == "Upgrade (Lv 2 +1)" and "Stamina +20" in texts, texts
+        else:
+            assert texts[0] == words(lang)["button"], texts
+            for text in texts:
+                in_language(text, lang)
+        prior = lang
+    assert g.files["track_%d" % GYM] == 1 and g.toggle_drawn[2] is True   # Track stays on
+    rev = g.site["button"]["rev"]
+    g.step(200)
+    assert g.site["button"]["rev"] == rev                            # the same language: the card stays
+    click(g)
+    assert g.files["plus_%d" % GYM] == 1
+    quiet(g)
+
+
+def t_lang_change_in_a_raid_and_in_the_menu():
+    g = ui_setup()
+    g.raid()
+    g.set_language("corean")
+    g.step(3)
+    g.back_to_hub()
+    show(g, GYM)
+    assert g.button_drawn[0] == WORDS["ko"]["button"], g.button_drawn
+    g.close_site()
+    g.save()
+    g.to_menu()
+    g.set_language("english")
+    g.load("a")
+    show(g, GYM)
+    assert g.button_drawn[0] == "Upgrade (Lv 2 +1)", g.button_drawn
+    quiet(g)
+    g = game(mod_ui_file=True)                                       # before any save: nothing is set up yet
+    g.set_language("corean")
+    assert g.code_failures == [], g.code_failures
+
+
+def t_lang_log_stays_english():
+    for lang in LOCALIZED:
+        g = setup(language=lang)
+        buy(g, GYM)
+        assert any(re.search(r" \+1 bought \(.+ x5, .+ x3, .+ x5\)$", x) for x in g.logs), g.logs
+
+
+def t_lang_a_value_is_in_every_language_the_same():
+    """The numbers of a card line do not depend on the language."""
+    seen = {}
+    for lang in ("english",) + LOCALIZED:
+        g = ui_setup(E={m: 2 for m in range(1, 13) if m != STORAGE}, installed=ALL_IN, language=lang)
+        for m in range(1, 13):
+            show(g, m)
+            nums = [re.findall(r"-?\d+(?:\.\d+)?", t) for p in g.drawn[1]["panels"] for t in p["lines"]]
+            assert nums and all(nums), (lang, m)
+            assert seen.setdefault(m, nums) == nums, (lang, m, nums, seen[m])
+            g.close_site()
+            g.step(2)
+
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("t_")]
 

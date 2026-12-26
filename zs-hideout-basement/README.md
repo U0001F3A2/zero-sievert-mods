@@ -8,6 +8,8 @@ There is no data.win patch and no `.bat`. It is a normal mod that you turn on in
 - **Slots:** the basement has 2 rows of 4 slots, each with the game's own supply pile. Walk up to one
   and use the normal build screen to build, upgrade, uninstall or put back a module.
 - **Effects:** modules in the basement work like modules anywhere else in the base.
+- **Languages:** its text follows the game's language: Korean (also with the Vanilla Korean Translation Revision
+  mod), Simplified Chinese, and English for the rest.
 
 ## Limits
 
@@ -81,14 +83,15 @@ loop over the array length. On entering the hideout, the mod:
 - `tools/zsbase.py`: a model of the game's base code (`lista_base`, `base_load`, `base_reset`,
   `scr_save_skill_and_base`, the slot bound check that closes the game, the build-site refresh),
   written from the game's bytecode.
-- `tests/test_basement.py`: 21 scenarios, each run with and without `and`/`or` short-circuiting.
+- `tests/test_basement.py`: 24 scenarios, each run with and without `and`/`or` short-circuiting.
   - The scenarios are: new game, build, raid; restart and load; switching saves and the new-game
     leak; duplicate modules; mod off then on; mods reload in the hideout; mod turned on while in
     the hideout; hatches and the shooting-range filter; the registry keyed by folder name; the
     registry storing wrapped functions; the mod's own registry entry missing (it still logs); a
     patched game; another slot count; no GML interface; arrays that copy on write; a blocked
     area; the player re-made in the same room (with far lights switched off); a rebuild after a
-    mods reload; spawning in the basement; the move up when the basement can't be set up; and a
+    mods reload; spawning in the basement; the prompts in each
+    language, after a switch, and with no basement; the move up when the basement can't be set up; and a
     check that the model closes on a bad slot.
   - The model also fails a rebuild run while the room is still being made, as the game does.
   - 16 deliberate breakages of the mod are each caught by at least one scenario.

@@ -19,6 +19,9 @@ brings shared items to your bag for you:
 
 Game 1.5.1, Mod API 5. Every player in the squad needs the mod, the same version.
 
+Languages: English, Korean and Simplified Chinese, following the game's setting (the Vanilla Korean
+Translation Revision mod's Korean too). Players in one squad can use different languages.
+
 ## Install
 
 0. **Back up your saves first.** Copy the folder `%LOCALAPPDATA%\ZERO_Sievert` somewhere safe.

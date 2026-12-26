@@ -41,6 +41,8 @@ SS_LOOT_MAX = 2500                   -- characters of an item as JSON (a call is
 SS_ITEM_ID_MAX = 64                  -- longest item id kept (vanilla ids are at most 42); keeps a
                                      -- full stash's shared state far below the 64 KB a mod gets
 SS_ACTION = "shared_stash_coop.put"  -- right-click menu entry (label in lang/english.csv)
+SS_ACTION_KO = "공유 보관함에 넣기"    -- ... and its names in other languages (each is its own label)
+SS_ACTION_ZH = "放入共享库存"
 SS_LOG = true                        -- one line per transfer in mod_logs/shared_stash_coop.log
 
 -- ---------------------------------------------------------------- state (mod variables)
@@ -149,11 +151,29 @@ ss_probe_drag = false        -- a drag of the game's, begun on the panel, is bei
 ss_tip_e = undefined
 ss_msg = ""
 ss_msg_t = 0
+ss_action = ""               -- the name our menu entry has now ("" = not in the menu)
 ss_font_s = undefined
 ss_font_m = undefined
 ss_spr_btn = undefined
 ss_spr_dark = undefined
 ss_spr_tab = undefined
+
+-- ---------------------------------------------------------------- language
+-- Text is chosen when it is shown, on the machine that shows it: what machines send each other
+-- (keys, "why" codes) has no text in it. "corean" is the Vanilla Korean Translation Revision mod's.
+SsLang = func() {
+    let _l = LanguageGetCurrent()
+    if ( (_l == "korean") or (_l == "corean") ) { return "ko" }
+    if ( _l == "chinese_simplified" ) { return "zh" }
+    return "en"
+}
+
+SsT = func(_en, _ko, _zh) {
+    let _l = SsLang()
+    if ( _l == "ko" ) { return _ko }
+    if ( _l == "zh" ) { return _zh }
+    return _en
+}
 
 -- ---------------------------------------------------------------- small helpers
 SsLog = func(_text) {
@@ -247,11 +267,13 @@ SsStackLimit = func(_item) {
 
 SsItemName = func(_item) {
     if ( SsItemOk(_item) ) { return ItemGetName(_item) }
-    return String(_item) + " (unknown item)"
+    return String(_item) + SsT(" (unknown item)", " (알 수 없는 물품)", "（未知物品）")
 }
 
-SsSay = func(_text) {
-    SsLog(_text)
+-- the log is always in English
+SsSay = func(_en, _ko, _zh) {
+    SsLog(_en)
+    let _text = SsT(_en, _ko, _zh)
     if ( ss_vis and SsIsOpen() ) {
         ss_msg = _text
         ss_msg_t = 240
@@ -1394,8 +1416,9 @@ SsHandleOp = func(_from, _a) {
 }
 
 -- ---------------------------------------------------------------- publishing (host / solo)
--- The host's name, for "Shared stash of ...". The succession line starts with the host.
-SsHostName = func() {
+-- The host's name (_unknown when it has none), for "Shared stash of ...". The succession line
+-- starts with the host.
+SsHostName = func(_unknown) {
     let _slot = CoopGetLocalSlot()
     let _line = CoopGetSuccession()
     if ( IsArray(_line) ) {
@@ -1405,7 +1428,7 @@ SsHostName = func() {
     if ( IsString(_n) ) {
         if ( _n != "" ) { return _n }
     }
-    return "the host"
+    return _unknown
 }
 
 -- [u, item, quantity, durability (-1 = none), x, y, w, h, "h" being taken | "-"]
@@ -1856,11 +1879,26 @@ SsPump = func() {
     return undefined
 }
 
-SsWhyText = func(_why) {
-    if ( _why == "full" ) { return "The shared stash is full: the item goes back to your bag." }
-    if ( _why == "quest" ) { return "Quest items can't go in the shared stash." }
-    if ( _why == "big" ) { return "That item carries too much data to share: it goes back to your bag." }
-    return "That item can't go in the shared stash: it goes back to your bag."
+-- Why the host did not take a deposit.
+SsSayWhy = func(_why) {
+    if ( _why == "full" ) {
+        SsSay("The shared stash is full: the item goes back to your bag.",
+            "공유 보관함이 가득 찼습니다. 물품을 가방으로 돌려보냅니다.",
+            "共享库存已满，物品将退回背包。")
+    } else if ( _why == "quest" ) {
+        SsSay("Quest items can't go in the shared stash.",
+            "임무 물품은 공유 보관함에 넣을 수 없습니다.",
+            "任务物品无法放入共享库存。")
+    } else if ( _why == "big" ) {
+        SsSay("That item carries too much data to share: it goes back to your bag.",
+            "데이터가 너무 많아 공유할 수 없습니다. 물품을 가방으로 돌려보냅니다.",
+            "该物品的数据过大，无法共享，将退回背包。")
+    } else {
+        SsSay("That item can't go in the shared stash: it goes back to your bag.",
+            "공유 보관함에 넣을 수 없습니다. 물품을 가방으로 돌려보냅니다.",
+            "该物品无法放入共享库存，将退回背包。")
+    }
+    return undefined
 }
 
 SsDeliver = func(_r, _loot) {
@@ -1911,11 +1949,15 @@ SsDeliver = func(_r, _loot) {
     }
     if ( _added < _qty ) {
         if ( SsFilled(_loot) ) {
-            SsSay("That container is filled: taking it out would lose most of what it holds, so it stays shared.")
+            SsSay("That container is filled: taking it out would lose most of what it holds, so it stays shared.",
+                "내용물이 든 컨테이너입니다. 꺼내면 내용물 대부분을 잃으므로 공유 보관함에 그대로 둡니다.",
+                "该容器装有物品：取出会丢失里面的大部分物品，因此仍留在共享库存中。")
         } else if ( _added == 0 ) {
-            SsSay("No room in your bag.")
+            SsSay("No room in your bag.", "가방에 공간이 없습니다.", "背包空间不足。")
         } else {
-            SsSay("Only part of the stack fit in your bag.")
+            SsSay("Only part of the stack fit in your bag.",
+                "가방 공간이 부족해 스택의 일부만 꺼냈습니다.",
+                "背包空间不足，只取出了一部分。")
         }
     }
     return undefined
@@ -1957,18 +1999,22 @@ SsResolveFatal = func(_r, _why) {
     if ( _r.k == "put" ) {
         _r.st = "ret"
         SsSaveJournal()
-        SsSay(SsWhyText(_why))
+        SsSayWhy(_why)
         SsGiveBacks()
         return undefined
     }
     if ( _r.k == "take" ) {
         if ( _why == "busy" ) {
-            SsSay("Another player is taking that item.")
+            SsSay("Another player is taking that item.",
+                "다른 플레이어가 꺼내는 중인 물품입니다.",
+                "其他玩家正在取出该物品。")
         } else {
-            SsSay("That item is no longer in the shared stash.")
+            SsSay("That item is no longer in the shared stash.",
+                "이제 공유 보관함에 없는 물품입니다.",
+                "该物品已不在共享库存中。")
         }
     }
-    if ( _r.k == "move" ) { SsSay("No room there.") }
+    if ( _r.k == "move" ) { SsSay("No room there.", "그 자리에는 공간이 없습니다.", "该位置空间不足。") }
     SsDropRecord(_r)
     return undefined
 }
@@ -2005,20 +2051,49 @@ SsOnResult = func(_res, _ok) {
 -- ---------------------------------------------------------------- player actions
 -- Checks everything that can be checked BEFORE the item leaves the screen: after LootTake the
 -- only exits are "the host has it", "back in the bag" or "waits in the journal".
--- Why this item can't go in the shared stash ("" = it can).
+-- Why this item can't go in the shared stash ("" = it can); SsSayRefusal has the texts.
 SsRefusal = func(_loot) {
     let _item = StructGet(_loot, "item")
-    if ( SsItemOk(_item) == false ) { return "That item can't go in the shared stash." }
-    if ( _item == SS_OLD_KEY ) { return "The old shared stash key can't go in: it opens nothing now." }
-    if ( StringLength(_item) > SS_ITEM_ID_MAX ) { return "That item can't go in the shared stash." }
-    if ( ItemIsQuestItem(_item) ) { return "Quest items can't go in the shared stash." }
-    if ( SsFilled(_loot) ) { return "Empty this container first: a filled one can't go in the shared stash." }
+    if ( SsItemOk(_item) == false ) { return "item" }
+    if ( _item == SS_OLD_KEY ) { return "oldkey" }
+    if ( StringLength(_item) > SS_ITEM_ID_MAX ) { return "item" }
+    if ( ItemIsQuestItem(_item) ) { return "quest" }
+    if ( SsFilled(_loot) ) { return "filled" }
     let _sz = ItemGetSize(_item)
-    if ( IsArray(_sz) == false ) { return "That item can't go in the shared stash." }
-    if ( (_sz[0] > SS_COLS) or (_sz[1] > SS_ROWS) ) { return "That item is too big for the shared stash." }
+    if ( IsArray(_sz) == false ) { return "item" }
+    if ( (_sz[0] > SS_COLS) or (_sz[1] > SS_ROWS) ) { return "size" }
     let _n = StringLength(JsonStringify(SsClone(_loot), false))
-    if ( (_n == 0) or (_n > SS_LOOT_MAX) ) { return "That item carries too much data to share." }
+    if ( (_n == 0) or (_n > SS_LOOT_MAX) ) { return "big" }
     return ""
+}
+
+SsSayRefusal = func(_why) {
+    if ( _why == "oldkey" ) {
+        SsSay("The old shared stash key can't go in: it opens nothing now.",
+            "예전 공유 보관함 열쇠는 넣을 수 없습니다. 이제 아무것도 열 수 없는 열쇠입니다.",
+            "旧的共享库存钥匙无法放入：它已经打不开任何东西。")
+    } else if ( _why == "quest" ) {
+        SsSay("Quest items can't go in the shared stash.",
+            "임무 물품은 공유 보관함에 넣을 수 없습니다.",
+            "任务物品无法放入共享库存。")
+    } else if ( _why == "filled" ) {
+        SsSay("Empty this container first: a filled one can't go in the shared stash.",
+            "먼저 컨테이너를 비우세요. 내용물이 든 컨테이너는 공유 보관함에 넣을 수 없습니다.",
+            "请先清空该容器：装有物品的容器无法放入共享库存。")
+    } else if ( _why == "size" ) {
+        SsSay("That item is too big for the shared stash.",
+            "공유 보관함에 넣기에는 너무 큰 물품입니다.",
+            "该物品太大，无法放入共享库存。")
+    } else if ( _why == "big" ) {
+        SsSay("That item carries too much data to share.",
+            "데이터가 너무 많아 공유할 수 없는 물품입니다.",
+            "该物品的数据过大，无法共享。")
+    } else {
+        SsSay("That item can't go in the shared stash.",
+            "공유 보관함에 넣을 수 없는 물품입니다.",
+            "该物品无法放入共享库存。")
+    }
+    return undefined
 }
 
 -- Where a drag can come from on a screen other than the stash's: the player's own items. A
@@ -2033,38 +2108,46 @@ SsOwnSource = func(_from) {
 
 SsDeposit = func(_loot, _page, _x, _y) {
     if ( GameIsInHub() == false ) {
-        SsSay("The shared stash can only be used in the hideout.")
+        SsSay("The shared stash can only be used in the hideout.",
+            "공유 보관함은 기지에서만 사용할 수 있습니다.",
+            "只能在地堡中使用共享库存。")
         return false
     }
     if ( SsLoadClient() == false ) { return false }
     let _lid = SsCurrentLid()
     if ( _lid == "" ) {
-        SsSay("Waiting for the host's shared stash...")
+        SsSay("Waiting for the host's shared stash...",
+            "호스트의 공유 보관함을 기다리는 중...",
+            "正在等待主机的共享库存……")
         return false
     }
     if ( IsStruct(_loot) == false ) { return false }
     let _why = SsRefusal(_loot)
     if ( _why != "" ) {
-        SsSay(_why)
+        SsSayRefusal(_why)
         return false
     }
     let _item = _loot.item
     let _sz = ItemGetSize(_item)
     if ( SsJournalRoom(_lid) == false ) {
-        SsSay("Too many transfers waiting; try again in a moment.")
+        SsSay("Too many transfers waiting; try again in a moment.",
+            "대기 중인 물품이 너무 많습니다. 잠시 후 다시 시도하세요.",
+            "等待处理的物品过多，请稍后再试。")
         return false
     }
     let _copy = JsonParse(JsonStringify(SsClone(_loot), false))
     if ( IsStruct(_copy) == false ) { return false }
     if ( (SsViewHasRoom(_sz[0], _sz[1]) == false) and (SsViewStackFor(_loot, -1, -1, -1, 0, 0) == false) ) {
-        SsSay("The shared stash is full.")
+        SsSay("The shared stash is full.", "공유 보관함이 가득 찼습니다.", "共享库存已满。")
         return false
     }
     if ( LootTake(_loot) == false ) {
         if ( StashIsOpen() or (InventoryIsOpen() == false) ) {
-            SsSay("That item can't be moved from here.")
+            SsSay("That item can't be moved from here.", "여기서는 옮길 수 없는 물품입니다.", "无法从此处移动该物品。")
         } else {
-            SsSay("While trading, only items in your bag or quick slots can go in the shared stash.")
+            SsSay("While trading, only items in your bag or quick slots can go in the shared stash.",
+                "거래 중에는 가방이나 빠른 슬롯에 있는 물품만 공유 보관함에 넣을 수 있습니다.",
+                "交易时，只有背包或快捷栏位中的物品可以放入共享库存。")
         }
         return false
     }
@@ -2079,18 +2162,22 @@ SsWithdraw = func(_u) {
     if ( SsLoadClient() == false ) { return false }
     let _lid = SsCurrentLid()
     if ( _lid == "" ) {
-        SsSay("Waiting for the host's shared stash...")
+        SsSay("Waiting for the host's shared stash...",
+            "호스트의 공유 보관함을 기다리는 중...",
+            "正在等待主机的共享库存……")
         return false
     }
     if ( SsPendingFor(_u, _lid) ) { return false }
     let _e = SsViewFind(_u)
     if ( _e == undefined ) { return false }
     if ( _e[8] == "h" ) {
-        SsSay("Another player is taking that item.")
+        SsSay("Another player is taking that item.", "다른 플레이어가 꺼내는 중인 물품입니다.", "其他玩家正在取出该物品。")
         return false
     }
     if ( SsJournalRoom(_lid) == false ) {
-        SsSay("Too many transfers waiting; try again in a moment.")
+        SsSay("Too many transfers waiting; try again in a moment.",
+            "대기 중인 물품이 너무 많습니다. 잠시 후 다시 시도하세요.",
+            "等待处理的物品过多，请稍后再试。")
         return false
     }
     SsQueueRecord(_lid, "take", { u : _u })
@@ -2198,7 +2285,9 @@ SsTakeTracked = func() {
     if ( SsLoadClient() == false ) { return undefined }
     let _lid = SsCurrentLid()
     if ( _lid == "" ) {
-        SsSay("Waiting for the host's shared stash...")
+        SsSay("Waiting for the host's shared stash...",
+            "호스트의 공유 보관함을 기다리는 중...",
+            "正在等待主机的共享库存……")
         return undefined
     }
     let _seen = {}
@@ -2220,9 +2309,13 @@ SsTakeTracked = func() {
         _p += 1
     }
     if ( _queued == 0 ) {
-        SsSay("Nothing here is needed by a tracked craft or quest.")
+        SsSay("Nothing here is needed by a tracked craft or quest.",
+            "추적 중인 제작이나 임무에 필요한 물품이 여기에 없습니다.",
+            "这里没有追踪中的制作或任务所需的物品。")
     } else {
-        SsSay("Taking " + String(_queued) + " for tracked crafts and quests.")
+        SsSay("Taking " + String(_queued) + " for tracked crafts and quests.",
+            "추적 중인 제작과 임무에 필요한 물품 " + String(_queued) + "개를 꺼냅니다.",
+            "正在为追踪中的制作和任务取出" + String(_queued) + "件物品。")
         SsPump()
     }
     return undefined
@@ -2250,7 +2343,9 @@ SsTakePage = func() {
     if ( SsLoadClient() == false ) { return undefined }
     let _lid = SsCurrentLid()
     if ( _lid == "" ) {
-        SsSay("Waiting for the host's shared stash...")
+        SsSay("Waiting for the host's shared stash...",
+            "호스트의 공유 보관함을 기다리는 중...",
+            "正在等待主机的共享库存……")
         return undefined
     }
     let _v = ss_view[ss_page]
@@ -2271,16 +2366,22 @@ SsTakePage = func() {
     }
     if ( _queued == 0 ) {
         if ( _more > 0 ) {
-            SsSay("Too many transfers waiting; try again in a moment.")
+            SsSay("Too many transfers waiting; try again in a moment.",
+                "대기 중인 물품이 너무 많습니다. 잠시 후 다시 시도하세요.",
+                "等待处理的物品过多，请稍后再试。")
         } else {
-            SsSay("Nothing on this page to take.")
+            SsSay("Nothing on this page to take.", "이 페이지에는 꺼낼 물품이 없습니다.", "此页没有可取出的物品。")
         }
     } else {
         SsPump()
         if ( _more > 0 ) {
-            SsSay("Taking " + String(_queued) + " item(s); press again for the other " + String(_more) + ".")
+            SsSay("Taking " + String(_queued) + " item(s); press again for the other " + String(_more) + ".",
+                "물품 " + String(_queued) + "개를 꺼냅니다. 나머지 " + String(_more) + "개는 다시 눌러 꺼내세요.",
+                "正在取出" + String(_queued) + "件物品，再按一次可取出其余" + String(_more) + "件。")
         } else {
-            SsSay("Taking " + String(_queued) + " item(s) to your bag.")
+            SsSay("Taking " + String(_queued) + " item(s) to your bag.",
+                "물품 " + String(_queued) + "개를 가방으로 꺼냅니다.",
+                "正在将" + String(_queued) + "件物品取出到背包。")
         }
     }
     return undefined
@@ -2327,6 +2428,8 @@ SsAutoSupply = func() {
     }
     let _items = StructGetNames(_stacks)
     let _said = ""
+    let _said_ko = ""
+    let _said_zh = ""
     let _total = 0
     -- one item per look (two items' InventoryHasSpace would count the same free cells), at most 8
     -- transfers (what was never sent is dropped when the session changes: SsDropUnsent)
@@ -2380,8 +2483,14 @@ SsAutoSupply = func() {
                             ss_auto_turn = _ix + 1
                             SsLog("tracked " + _it + ": need " + String(_n) + " (" + SsTrackedKinds(_it) + "), taking " + String(_q))
                             _total += _q
-                            if ( _said != "" ) { _said += ", " }
+                            if ( _said != "" ) {
+                                _said += ", "
+                                _said_ko += ", "
+                                _said_zh += "、"
+                            }
                             _said += String(_q) + " " + SsItemName(_it)
+                            _said_ko += SsItemName(_it) + " " + String(_q) + "개"
+                            _said_zh += String(_q) + "个" + SsItemName(_it)
                         }
                     }
                 }
@@ -2390,7 +2499,9 @@ SsAutoSupply = func() {
         _k += 1
     }
     if ( _total > 0 ) {
-        SsSay("Shared stash: taking " + _said + " for what you track.")
+        SsSay("Shared stash: taking " + _said + " for what you track.",
+            "공유 보관함에서 추적 중인 목표에 필요한 물품을 꺼냅니다: " + _said_ko,
+            "共享库存：正在为追踪目标取出" + _said_zh + "。")
         SsPump()
     }
     return undefined
@@ -2427,9 +2538,13 @@ SsSetOpen = func(_v) {
     if ( _v ) {
         SsPump()
         if ( SsCurrentLid() == "" ) {
-            SsSay("Waiting for the host's shared stash...")
+            SsSay("Waiting for the host's shared stash...",
+                "호스트의 공유 보관함을 기다리는 중...",
+                "正在等待主机的共享库存……")
         } else if ( CoopIsActive() ) {
-            SsSay("Shared stash of " + SsHostName())
+            SsSay("Shared stash of " + SsHostName("the host"),
+                SsHostName("호스트") + "의 공유 보관함",
+                SsHostName("主机") + "的共享库存")
         }
     }
     return undefined
@@ -2541,13 +2656,21 @@ SsFont = func(_f) {
     return undefined
 }
 
+-- The font of a label: the bundled one has only Latin letters, so other languages get the game's.
+-- Set it before measuring too.
+SsLabelFont = func() {
+    if ( SsLang() == "en" ) { SsFont(ss_font_s) } else { DrawResetFont() }
+    return undefined
+}
+
 SsFitScale = func(_text, _maxw) {
     let _w = StringWidth(_text, 1)
     if ( (_w <= _maxw) or (_w <= 0) ) { return 1 }
     return _maxw / _w
 }
 
-SsDrawButton = func(_x1, _y1, _x2, _y2, _label, _hover, _active) {
+-- _number: the label is a page number (always in the bundled font)
+SsDrawButton = func(_x1, _y1, _x2, _y2, _label, _number, _hover, _active) {
     let _spr = ss_spr_dark
     let _col = "#ECE6D8"
     if ( _active ) {
@@ -2557,7 +2680,7 @@ SsDrawButton = func(_x1, _y1, _x2, _y2, _label, _hover, _active) {
     let _frm = 0
     if ( _hover ) { _frm = 1 }
     DrawSpriteStretched(_spr, _frm, _x1, _y1, _x2 - _x1, _y2 - _y1)
-    SsFont(ss_font_s)
+    if ( _number ) { SsFont(ss_font_s) } else { SsLabelFont() }
     DrawText(Floor((_x1 + _x2) / 2), Floor((_y1 + _y2) / 2), _label, _col, 1, SsFitScale(_label, _x2 - _x1 - 8), fa_center, fa_middle)
     DrawResetFont()
     return undefined
@@ -2659,7 +2782,7 @@ SsDrawGhost = func(_item, _x, _y, _w, _h, _fits) {
 }
 
 SsStatusText = func() {
-    if ( ss_view_ok == false ) { return "Offline" }
+    if ( ss_view_ok == false ) { return SsT("Offline", "오프라인", "离线") }
     if ( ss_ready == false ) { return "" }
     let _lid = StructGet(ss_meta, "lid")
     let _n = 0
@@ -2677,20 +2800,20 @@ SsStatusText = func() {
         }
         _i += 1
     }
-    if ( _ret > 0 ) { return "Bag full: " + String(_ret) }
-    if ( _n > 0 ) { return "Syncing " + String(_n) }
-    if ( _other > 0 ) { return String(_other) + " waiting" }
+    if ( _ret > 0 ) { return SsT("Bag full: ", "가방 가득: ", "背包已满：") + String(_ret) }
+    if ( _n > 0 ) { return SsT("Syncing ", "동기화 중: ", "同步中：") + String(_n) }
+    if ( _other > 0 ) { return SsT(String(_other) + " waiting", "대기 중: " + String(_other), "等待中：" + String(_other)) }
     return ""
 }
 
 SsDrawTip = func(_mx, _my, _e) {
     let _lines = [SsItemName(_e[1])]
-    if ( _e[2] > 1 ) { ArrayPush(_lines, "Quantity: " + String(_e[2])) }
-    if ( (_e[3] >= 0) and (SsStackLimit(_e[1]) <= 1) ) { ArrayPush(_lines, "Durability: " + String(Round(_e[3])) + "%") }
+    if ( _e[2] > 1 ) { ArrayPush(_lines, SsT("Quantity: ", "수량: ", "数量：") + String(_e[2])) }
+    if ( (_e[3] >= 0) and (SsStackLimit(_e[1]) <= 1) ) { ArrayPush(_lines, SsT("Durability: ", "내구도: ", "耐久：") + String(Round(_e[3])) + "%") }
     if ( _e[8] == "h" ) {
-        ArrayPush(_lines, "Being taken by a player")
+        ArrayPush(_lines, SsT("Being taken by a player", "다른 플레이어가 꺼내는 중", "其他玩家正在取出"))
     } else {
-        ArrayPush(_lines, "Click: take to bag   Drag: move")
+        ArrayPush(_lines, SsT("Click: take to bag   Drag: move", "클릭: 가방으로 꺼내기   드래그: 옮기기", "点击：取出到背包   拖动：移动"))
     }
     DrawResetFont()
     let _lh = Max(22, StringHeight("Ag") + 4)
@@ -2727,17 +2850,17 @@ SsDrawPanel = func(_mx, _my, _over, _gdrag) {
     let _i = 0
     while ( _i < SS_PAGES ) {
         let _x1 = ss_hx + _i * 44
-        SsDrawButton(_x1, ss_hy, _x1 + 40, ss_hy + 40, String(_i + 1), _hb == ("p" + String(_i)), _i == ss_page)
+        SsDrawButton(_x1, ss_hy, _x1 + 40, ss_hy + 40, String(_i + 1), true, _hb == ("p" + String(_i)), _i == ss_page)
         _i += 1
     }
     let _tx = ss_hx + SS_PAGES * 44 + 4
-    let _label = "Take page"
-    if ( ss_screen_stash ) { _label = "Take tracked" }
-    SsDrawButton(_tx, ss_hy, _tx + 128, ss_hy + 40, _label, (_hb == "take") and (_dragging == false), false)
+    let _label = SsT("Take page", "페이지 꺼내기", "取出整页")
+    if ( ss_screen_stash ) { _label = SsT("Take tracked", "추적 물품 꺼내기", "取出追踪物品") }
+    SsDrawButton(_tx, ss_hy, _tx + 128, ss_hy + 40, _label, false, (_hb == "take") and (_dragging == false), false)
     let _sx2 = ss_px2 - 56
     let _st = SsStatusText()
     if ( _st != "" ) {
-        SsFont(ss_font_s)
+        SsLabelFont()
         let _sx1 = _tx + 134
         DrawText(_sx2, ss_hy + 20, _st, "#C9C2B0", 1, SsFitScale(_st, Max(8, _sx2 - _sx1)), fa_right, fa_middle)
         DrawResetFont()
@@ -2785,7 +2908,10 @@ SsDrawPanel = func(_mx, _my, _over, _gdrag) {
     }
     if ( ss_view_ok == false ) {
         DrawResetFont()
-        DrawText(ss_gx + ss_gw / 2, ss_gy + ss_gh / 2, "Waiting for the host's shared stash...", "#C9C2B0", 1, SsFitScale("Waiting for the host's shared stash...", ss_gw - 24), fa_center, fa_middle)
+        let _wt = SsT("Waiting for the host's shared stash...",
+            "호스트의 공유 보관함을 기다리는 중...",
+            "正在等待主机的共享库存……")
+        DrawText(ss_gx + ss_gw / 2, ss_gy + ss_gh / 2, _wt, "#C9C2B0", 1, SsFitScale(_wt, ss_gw - 24), fa_center, fa_middle)
     }
     if ( ss_msg_t > 0 ) {
         let _y2 = ss_gy + ss_gh
@@ -2807,8 +2933,9 @@ SsDrawTab = func(_hover, _open, _gdrag) {
     }
     let _col = "#ECE6D8"
     if ( _open ) { _col = "#FFD24A" }
-    SsFont(ss_font_s)
-    DrawText(Floor((ss_tx1 + ss_tx2) / 2), Floor((ss_ty1 + ss_ty2) / 2), "Shared", _col, 1, SsFitScale("Shared", ss_tx2 - ss_tx1 - 8), fa_center, fa_middle)
+    SsLabelFont()
+    let _label = SsT("Shared", "공유", "共享")
+    DrawText(Floor((ss_tx1 + ss_tx2) / 2), Floor((ss_ty1 + ss_ty2) / 2), _label, _col, 1, SsFitScale(_label, ss_tx2 - ss_tx1 - 8), fa_center, fa_middle)
     DrawResetFont()
     if ( ss_ready ) {
         if ( ArrayLength(ss_journal) > 0 ) { DrawCircle(ss_tx2 - 8, ss_ty1 + 8, 4, "#E5C130", 1, false) }
@@ -2825,7 +2952,7 @@ SsPressPanel = func(_mx, _my) {
     let _e = SsViewAt(ss_page, _cell[0], _cell[1])
     if ( _e == undefined ) { return undefined }
     if ( _e[8] == "h" ) {
-        SsSay("Another player is taking that item.")
+        SsSay("Another player is taking that item.", "다른 플레이어가 꺼내는 중인 물품입니다.", "其他玩家正在取出该物品。")
         return undefined
     }
     if ( SsPendingFor(_e[0], StructGet(ss_meta, "lid")) ) { return undefined }
@@ -2851,7 +2978,7 @@ SsReleaseDrag = func(_mx, _my) {
     let _y = Clamp(_cell[1] - ss_grab_cy, 0, SS_ROWS - _e[7])
     if ( (_x == _e[4]) and (_y == _e[5]) ) { return undefined }
     if ( SsViewFits(ss_page, _x, _y, _e[6], _e[7], _u) == false ) {
-        SsSay("No room there.")
+        SsSay("No room there.", "그 자리에는 공간이 없습니다.", "该位置空间不足。")
         return undefined
     }
     SsQueueMove(_u, ss_page, _x, _y)
@@ -2919,13 +3046,29 @@ ss_spr_btn = SpriteGet("s_ui_button")
 ss_spr_dark = SpriteGet("s_ui_button_dark")
 ss_spr_tab = SpriteGet("s_ui_tab")
 LanguageAddStrings("english", "lang/english.csv")
-ItemActionAdd(SS_ACTION, "*")
+
+-- Puts our menu entry in the menu under this language's name, or takes it out.
+SsActionSet = func(_on) {
+    let _a = ""
+    if ( _on ) { _a = SsT(SS_ACTION, SS_ACTION_KO, SS_ACTION_ZH) }
+    if ( (ss_action != "") and (ss_action != _a) ) { ItemActionRemove(ss_action, "*") }
+    if ( _a != "" ) { ItemActionAdd(_a, "*") }
+    ss_action = _a
+    return undefined
+}
+SsActionSet(true)
 
 -- The v1.2.0 test build gave a "shared stash key". It stays a known item (a save that holds one
 -- loads as before) and leaves the bag in the hideout (SsDropOldKey).
 if ( ItemExists(SS_OLD_KEY) == false ) { ItemCreate(SS_OLD_KEY, "none") }
-ItemSetName(SS_OLD_KEY, "Old shared stash key")
-ItemSetDescription(SS_OLD_KEY, "Left by a test version of the Shared Stash mod. It opens nothing; it leaves your bag in the hideout.")
+SsNameOldKey = func() {
+    ItemSetName(SS_OLD_KEY, SsT("Old shared stash key", "예전 공유 보관함 열쇠", "旧的共享库存钥匙"))
+    ItemSetDescription(SS_OLD_KEY, SsT("Left by a test version of the Shared Stash mod. It opens nothing; it leaves your bag in the hideout.",
+        "Shared Stash 모드의 시험판이 남긴 열쇠입니다. 아무것도 열 수 없으며, 기지에 들어오면 가방에서 사라집니다.",
+        "Shared Stash 模组测试版留下的钥匙。它打不开任何东西，进入地堡后会从背包中消失。"))
+    return undefined
+}
+SsNameOldKey()
 ItemSetWeight(SS_OLD_KEY, 0)
 ItemSetPriceValue(SS_OLD_KEY, 0)
 ItemSetStackLimit(SS_OLD_KEY, 1)
@@ -2936,7 +3079,7 @@ ItemSetSpriteInventory(SS_OLD_KEY, "shared_stash_coop_key")
 FilterAssignFunction("item_tooltip_lines", func(_lines, _loot) {
     if ( IsStruct(_loot) ) {
         let _n = SsSharedCount(StructGet(_loot, "item"))
-        if ( _n > 0 ) { ArrayPush(_lines, "In shared stash: " + String(_n)) }
+        if ( _n > 0 ) { ArrayPush(_lines, SsT("In shared stash: ", "공유 보관함: ", "共享库存：") + String(_n)) }
     }
     return _lines
 })
@@ -2977,9 +3120,13 @@ SsEmptyStashPage = func() {
 SsNeedEmptyPage = func() {
     let _e = SsEmptyStashPage()
     if ( _e > 0 ) {
-        SsSay("The shared stash opens over an empty stash page: open page " + String(_e) + ", then Shared.")
+        SsSay("The shared stash opens over an empty stash page: open page " + String(_e) + ", then Shared.",
+            "공유 보관함은 빈 보관함 페이지에서만 열립니다. " + String(_e) + "페이지를 연 다음 공유 탭을 누르세요.",
+            "共享库存只能在空的库存页上打开：请打开第" + String(_e) + "页，再点击“共享”。")
     } else {
-        SsSay("The shared stash opens over an empty stash page: empty one of your stash pages first.")
+        SsSay("The shared stash opens over an empty stash page: empty one of your stash pages first.",
+            "공유 보관함은 빈 보관함 페이지에서만 열립니다. 먼저 보관함 페이지 하나를 비우세요.",
+            "共享库存只能在空的库存页上打开：请先清空一个库存页。")
     }
     return undefined
 }
@@ -3020,9 +3167,12 @@ SsDropOldKey = func() {
         _p += 1
     }
     if ( _found >= 0 ) {
-        let _t = "An old shared stash key is on stash page " + String(_found + 1) + ": move it to your bag and it goes on your next visit to the hideout."
+        let _n1 = String(_found + 1)
+        let _t = "An old shared stash key is on stash page " + _n1 + ": move it to your bag and it goes on your next visit to the hideout."
         SsLog(_t)
-        CoopNotice(_t, 3)
+        CoopNotice(SsT(_t,
+            "예전 공유 보관함 열쇠가 보관함 " + _n1 + "페이지에 있습니다. 가방으로 옮겨 두면 다음에 기지에 들어올 때 사라집니다.",
+            "第" + _n1 + "个库存页上有一把旧的共享库存钥匙：请移到背包中，下次进入地堡时它就会消失。"), 3)
     }
     return undefined
 }
@@ -3066,7 +3216,9 @@ EventAssignFunction("draw_gui", func() {
             SsSetOpen(false)
             _open = false
             ss_down_btn = ""
-            SsSay("The shared stash closed: it shows only over an empty stash page.")
+            SsSay("The shared stash closed: it shows only over an empty stash page.",
+                "공유 보관함을 닫았습니다. 빈 보관함 페이지에서만 표시됩니다.",
+                "共享库存已关闭：它只能显示在空的库存页上。")
             if ( SS_PROBE ) { SsLog("probe: closed the panel (stash page " + String(ss_spage + 1) + " is not empty)") }
         } else if ( _st != 1 ) {
             -- the page isn't known this frame: no panel (nothing of ours to press) until it is,
@@ -3284,7 +3436,9 @@ EventAssignFunction("item_dropped_on_mod_ui", func(_loot, _from, _gx, _gy) {
     -- was shown
     if ( ss_gdrag_from_panel or ss_down_in ) { return undefined }
     if ( ss_down_b != SsShownB() ) {
-        SsSay("The shared stash changed: drop the item again.")
+        SsSay("The shared stash changed: drop the item again.",
+            "공유 보관함이 바뀌었습니다. 물품을 다시 놓으세요.",
+            "共享库存已变更，请重新放入物品。")
         return undefined
     }
     if ( SsIn(_gx, _gy, ss_tx1, ss_ty1, ss_tx2, ss_ty2) ) {
@@ -3319,7 +3473,7 @@ EventAssignFunction("item_dropped_on_mod_ui", func(_loot, _from, _gx, _gy) {
 })
 
 EventAssignFunction("item_action", func(_loot, _action) {
-    if ( _action == SS_ACTION ) { SsDeposit(_loot, ss_page, -1, -1) }
+    if ( (_action == SS_ACTION) or (_action == SS_ACTION_KO) or (_action == SS_ACTION_ZH) ) { SsDeposit(_loot, ss_page, -1, -1) }
     return undefined
 })
 
@@ -3333,7 +3487,9 @@ EventAssignFunction("enter_hub", func() {
     ss_open_stash = false
     ss_open_other = false
     ss_oldkey_scan = true
-    ItemActionAdd(SS_ACTION, "*")
+    -- the language may be one that another mod added after this one was loaded
+    SsActionSet(true)
+    SsNameOldKey()
     SsLoadClient()
     if ( SsLoadLedger() ) { SsPublish(true) }
     SsGiveBacks()
@@ -3342,7 +3498,15 @@ EventAssignFunction("enter_hub", func() {
 })
 
 EventAssignFunction("map_generated", func(_area_id, _generator, _is_authority) {
-    if ( GameIsInHub() == false ) { ItemActionRemove(SS_ACTION, "*") }
+    if ( GameIsInHub() == false ) { SsActionSet(false) }
+    return undefined
+})
+
+-- Another language was picked: what was named or said in the old one changes with it.
+EventAssignFunction("language_changed", func(_language) {
+    if ( ss_action != "" ) { SsActionSet(true) }
+    SsNameOldKey()
+    ss_msg_t = 0
     return undefined
 })
 

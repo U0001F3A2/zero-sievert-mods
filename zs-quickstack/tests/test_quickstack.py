@@ -1,6 +1,7 @@
 import configparser
 from copy import deepcopy
 import random
+import re
 import unittest
 
 from game import ROOT, Game, loot, bag, cell, layout, quantity
@@ -8,6 +9,74 @@ from game import ROOT, Game, loot, bag, cell, layout, quantity
 
 def full(free=1, item="a"):
     return [loot(item, 10 - free)] + [loot("b", 10, i) for i in range(1, 88)]
+
+
+# Every notice, as the player sees it: (English, Korean, Simplified Chinese).
+NOTICES = {
+    "stored": ("Quick Stack stored 3 items from 1 stack.", "가방의 스택 1개에서 물품 3개를 보관했습니다.",
+                "已将背包中的 1 组物品（共 3 件）存入库存。"),
+    "skipped": ("Quick Stack stored 1 item from 1 stack. Skipped protected tabs (1).",
+                "가방의 스택 1개에서 물품 1개를 보관했습니다. 보호된 페이지(1)는 건너뛰었습니다.",
+                "已将背包中的 1 组物品（共 1 件）存入库存。已跳过受保护的库存页（1）。"),
+    "nothing": ("Quick Stack stored nothing: nothing to store, or no room.",
+                "보관할 물품이 없거나 공간이 부족합니다.",
+                "没有可存放的物品，或空间不足。"),
+    "interrupted": ("Quick Stack stopped after 1 item. Press F10 again to continue.",
+                    "물품 1개를 보관한 뒤 중단됐습니다. 계속하려면 F10을 다시 누르세요.",
+                "存放 1 件物品后已停止。再按一次 F10 可继续。"),
+    "failed": ("Quick Stack stopped after 0 items. Last transfer cancelled.",
+               "물품 0개를 보관한 뒤 중단됐습니다. 마지막 이동은 취소됐습니다.",
+                "存放 0 件物品后已停止。最后一次转移已取消。"),
+    "check": ("Quick Stack stopped. Check your bag and stash before continuing.",
+              "Quick Stack이 중단됐습니다. 계속하기 전에 가방과 보관함을 확인하세요.",
+                "Quick Stack 已停止。请先检查背包和库存，再继续操作。"),
+    "pending": ("Quick Stack has items to return. Make room in your bag and press F10.",
+                "돌려받을 물품이 있습니다. 가방에 공간을 만든 뒤 F10을 누르세요.",
+                "有物品待归还。请在背包中腾出空间，然后按 F10。"),
+    "returned": ("Quick Stack returned the remaining items.", "남은 물품을 가방에 돌려놓았습니다.",
+                "剩余物品已放回背包。"),
+    "open": ("Close your inventory, then press F10.", "소지품 화면을 닫은 뒤 F10을 누르세요.",
+                "请先关闭物品栏，再按 F10。"),
+    "closing": ("Inventory is closing. Press F10 again.", "소지품 화면이 닫히는 중입니다. F10을 다시 누르세요.",
+                "物品栏正在关闭，请再按一次 F10。"),
+}
+KEEP = ("Keep in bag on/off", "가방에 남기기 켜기/끄기", "保留在背包：开/关")
+LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2}
+
+
+def situation(name, lang):
+    """A game that has just shown the notice."""
+    if name == "nothing":
+        g = Game([], [[]], lang=lang)
+    elif name == "skipped":
+        g = Game([bag("a", 1)], [[loot("a", 2), loot("gun", 1, 1)], [loot("a", 2)]], lang=lang)
+    elif name == "interrupted":
+        g = Game([bag("a", 1), bag("b", 1, 1)], [[loot("a", 1), loot("b", 1, 1)]], lang=lang)
+        g.draw(True, True)
+        while not g.writes:
+            g.draw()
+        g.open = True
+        g.draw()
+        return g
+    elif name in ("pending", "returned"):
+        g = Game([bag("a", 8)], [full(2)], lang=lang)
+        g.reject_adds = True
+        g.press()
+        g.reject_adds = name == "pending"
+    else:
+        g = Game([bag("a", 3)], [[loot("a", 1)]], lang=lang)
+        if name in ("failed", "check"):
+            g.reject_removes.add(1)
+        if name == "check":
+            g.reject_writes.add(2)
+        if name in ("open", "closing"):
+            g.open = True
+            g.draw()
+            g.open = name == "open"
+            g.draw(True, True)
+            return g
+    g.press()
+    return g
 
 
 class QuickStack(unittest.TestCase):
@@ -552,6 +621,49 @@ class QuickStack(unittest.TestCase):
         g.lang = "corean"
         self.press(g)
         self.assertIn("3개", g.notices[-1])
+
+    def test_every_notice_in_every_language(self):
+        for lang, at in LANGUAGES.items():
+            for name, texts in NOTICES.items():
+                with self.subTest(lang=lang, notice=name):
+                    g = situation(name, lang)
+                    self.assertEqual(g.notices[-1], texts[at])
+                    self.assertIn(texts[0], g.logs)              # the log stays English
+                    self.assertLessEqual(len(g.notices[-1]), 200)
+                    if at:
+                        self.assertEqual(re.findall("[A-Za-z]{2,}", texts[at].replace("Quick Stack", "")), [])
+
+    def test_the_menu_row_follows_the_language(self):
+        for lang, at in LANGUAGES.items():
+            g = Game([], [[]], lang=lang)
+            self.assertEqual(g.actions, [(KEEP[at], "*")], lang)
+        for lang, at in list(LANGUAGES.items()) * 2:
+            g.switch(lang)
+            self.assertEqual(g.actions, [(KEEP[at], "*")], lang)
+        # a language that another mod brings later, without the event
+        g.lang = "english"
+        g.events["enter_hub"]()
+        self.assertEqual(g.actions, [(KEEP[0], "*")])
+        g.lang = "corean"
+        g.events["enter_hub"]()
+        self.assertEqual(g.actions, [(KEEP[1], "*")])
+
+    def test_the_mark_works_by_every_name(self):
+        for name in KEEP:
+            g = Game([bag("a", 3)], [[loot("a", 1)]])
+            g.events["item_action"](g.bag[0], name)
+            self.press(g)
+            self.assertEqual(len(g.bag), 1, name)
+            g.events["item_action"](g.bag[0], name)
+            self.press(g)
+            self.assertEqual(g.bag, [], name)
+
+    def test_notices_follow_a_switch(self):
+        g = Game([], [[]])
+        for lang, at in LANGUAGES.items():
+            g.switch(lang)
+            g.press()
+            self.assertEqual(g.notices[-1], NOTICES["nothing"][at], lang)
 
     def test_quality_of_life_protect(self):
         for flag, left in ((False, 0), (True, 1)):

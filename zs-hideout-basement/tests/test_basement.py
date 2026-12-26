@@ -18,6 +18,10 @@ from zsbase import BED, GARDEN, GYM, KITCHEN, STORAGE, Game, GameAbort  # noqa: 
 
 STRICT = False
 BASEMENT_SLOTS = list(range(7, 15))
+# the hatches' prompts, down and up: (English, Korean, Simplified Chinese)
+DOWN = ("Climb down to the basement", "지하실로 내려가기", "下到地下室")
+UP = ("Climb up to the bunker", "벙커로 올라가기", "返回地堡")
+LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2}
 
 
 def game(**kw):
@@ -205,6 +209,50 @@ def t_hatches_and_filter():
             assert 336 <= x0 and x1 <= 368 and 1040 <= y0 and y1 <= 1072, (x0, y0, x1, y1)
         else:                                              # downstairs: on the basement floor
             assert 1296 <= x0 and x1 <= 1776 and 48 <= y0 and y1 <= 304, (x0, y0, x1, y1)
+
+
+def labels(g):
+    return [g.interact[k][3] for k in ("bs_down", "bs_up")]
+
+
+def t_prompts_in_every_language():
+    for lang, at in LANGUAGES.items():
+        g = game(lang=lang)
+        g.new_game("A")
+        assert_ready(g)
+        assert labels(g) == [DOWN[at], UP[at]], (lang, labels(g))
+
+
+def t_prompts_follow_the_language():
+    g = game()
+    g.new_game("A")
+    for lang, at in list(LANGUAGES.items()) * 2:
+        g.switch(lang)
+        assert labels(g) == [DOWN[at], UP[at]], (lang, labels(g))
+        assert len(g.interact) == 2 and g.interact["bs_down"][:3] == (352, 1056, 20)
+    assert_ready(g)                      # no second set of hatches, walls or lights
+    assert len([i for i in g.instances if i["object"] == "bs_hatch"]) == 2
+    # in a raid and in the menu there are no hatches: nothing is added there
+    g._leave_room()
+    g.room = "r_raid"
+    g.switch("korean")
+    assert g.interact == {}
+    g._enter_hub()
+    assert labels(g) == [DOWN[1], UP[1]]
+    g.to_menu()
+    g.switch("english")
+    assert g.interact == {}
+
+
+def t_no_prompts_without_a_basement():
+    # the basement could be made on one visit and not on the next
+    g = game()
+    g.new_game("A")
+    g.blocked_cells = {("Floor_decoration", 1500, 200)}
+    g.raid_and_back()
+    assert g.interact == {}
+    g.switch("korean")
+    assert g.interact == {}
 
 
 def t_registry_keyed_by_folder():

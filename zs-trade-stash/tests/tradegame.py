@@ -90,7 +90,7 @@ class Method:
 
 
 class Game:
-    def __init__(self, bag=(), tabs=((),), data=None, classes=("asset",), missing=(), rival=False, bridge=True):
+    def __init__(self, bag=(), tabs=((),), data=None, classes=("asset",), missing=(), rival=False, bridge=True, lang="english"):
         self.save = Row(bag=Rows(deep(r) for r in bag), data=deep(data or {}))
         for i, tab in enumerate(tabs):
             self.save["chest_%d" % i] = Rows(deep(r) for r in tab)
@@ -108,7 +108,7 @@ class Game:
         self.fail = {}                            # function name -> call number that throws
         self.calls = Counter()
         self.space, self.popup, self.actions, self.target = True, False, set(), "pre_raid"
-        self.lang = "english"
+        self.lang = lang
         self.G = {"Mods_Data": {"Trade From Stash": {"enabled": True, "event_functions": self.events}},
                   "__Mods_Context_Current": None}
         if rival:

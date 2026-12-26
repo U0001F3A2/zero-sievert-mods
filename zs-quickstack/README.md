@@ -35,8 +35,9 @@ stack; a stack you join it to takes it over.
    needs no loader. In co-op, install the same version on each machine.
 
 Each player controls their own backpack and stash. The mod makes no network calls and
-does not use a teammate's items or the separate Shared Stash mod. Notices use Korean
-when the game is in Korean and English otherwise.
+does not use a teammate's items or the separate Shared Stash mod. Its text
+follows the game's language: Korean (also with the Vanilla Korean Translation Revision mod),
+Simplified Chinese, and English for the rest.
 
 **Sort by type** with the game's own stash sort button. With multiple tabs unlocked,
 click **Sorting: this tab** to change it to **Sorting: all tabs**, then **Sort Type**.
@@ -76,6 +77,10 @@ This may move items between tabs and change which tabs match next time you use F
 - To remove, close the game and move the **Quick Stack** folder out of **Mods**.
 
 ## Changes
+
+**0.1.8**
+
+- Added Simplified Chinese text and polished the Korean.
 
 **0.1.6**
 

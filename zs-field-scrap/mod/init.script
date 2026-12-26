@@ -28,12 +28,16 @@
 -- The game's scrap functions are reached through its undocumented GML interface
 -- (__katspeak_get_gml_interface), as Quality of Life and Basement Slots do. If any of them is
 -- missing the mod scraps nothing and says why (mod_logs/field_scrap.log).
+--
+-- The player's texts are in Korean or Simplified Chinese when the game is, else in English; logs in English.
 
 FS_NAME = "Field Scrap"          -- must match meta.ini name (the game's mod registry key)
 FS_ID = "field_scrap"            -- must match meta.ini id (ModLog writes mod_logs/<id>.log)
-FS_VERSION = "v0.5.0"            -- as meta.ini says
+FS_VERSION = "v0.5.1"            -- as meta.ini says
 FS_ACTION = "Scrap"              -- the game's own row name: the two rows show as one
 FS_ALL = "Scrap with parts"      -- the second row on guns: the parts are scrapped too
+FS_ALL_KO = "부착물까지 스크랩"  -- the same row in Korean (the game's Scrap row there: 스크랩)
+FS_ALL_ZH = "连同配件分解"        -- and in Simplified Chinese (the game's: 分解)
 FS_ALL_MATCH = "category:weapon"
 FS_TYPES = ["weapon", "material", "armor", "food", "med", "ammo"]   -- the scrap types that get the row
 FS_TICK = 0.25                   -- seconds between ticks
@@ -61,7 +65,7 @@ fs_told_off = false              -- the player was told the mod is off (once per
 fs_rows = []                     -- the matches of this mod's Scrap rows (item ids and "category:<c>")
 fs_id_set = {}                   -- the item ids they name
 fs_cat_set = {}                  -- the categories they name
-fs_all_row = false               -- the game has the "Scrap with parts" row
+fs_all_row = ""                  -- the name the game has the "Scrap with parts" row under ("": no row)
 fs_timer = -1
 
 fs_needed_api = ["variable_global_get", "asset_get_index", "method", "is_method"]
@@ -72,15 +76,39 @@ fs_log = func(_text) {
     ModLog(FS_VERSION + " | " + _text)
 }
 
-fs_say = func(_text) {
-    fs_log(_text)
-    CoopNotice(_text, 4)
+-- The language of the player's texts. "corean" is the mod Vanilla Korean Translation Revision's Korean.
+fs_lang = func() {
+    let _l = LanguageGetCurrent()
+    if ( (_l == "korean") or (_l == "corean") ) { return "ko" }
+    if ( _l == "chinese_simplified" ) { return "zh" }
+    return "en"
+}
+
+-- The text in the player's language
+fs_t = func(_en, _ko, _zh) {
+    let _l = fs_lang()
+    if ( _l == "ko" ) { return _ko }
+    if ( _l == "zh" ) { return _zh }
+    return _en
+}
+
+-- Notices: shown in the player's language, logged in English
+fs_say = func(_en, _ko, _zh) {
+    fs_log(_en)
+    CoopNotice(fs_t(_en, _ko, _zh), 4)
 }
 
 -- a result: shorter, so the next prompt doesn't wait long behind it (notices queue)
-fs_tell = func(_text) {
-    fs_log(_text)
-    CoopNotice(_text, 3)
+fs_tell = func(_en, _ko, _zh) {
+    fs_log(_en)
+    CoopNotice(fs_t(_en, _ko, _zh), 3)
+}
+
+-- The mod is off. The technical reason (fs_fail) is given in English only; the log has it too.
+fs_say_off = func() {
+    fs_say("Field Scrap is off: " + fs_fail + ".",
+        "Field Scrap이 꺼져 있습니다: 필요한 게임 기능을 찾지 못했습니다. 자세한 내용은 mod_logs/field_scrap.log에 있습니다.",
+        "Field Scrap已关闭：找不到所需的游戏功能。详情见mod_logs/field_scrap.log。")
 }
 
 fs_stop = func(_why) {
@@ -336,13 +364,25 @@ fs_scrap_parts = func(_back, _gains) {
     return _r
 }
 
--- "138 Weapon scrap and 7 Material scrap"
-fs_gains_text = func(_gains) {
+-- "138 Weapon scrap and 7 Material scrap", in the language _lang
+fs_gains_text = func(_lang, _gains) {
     let _t = ""
     let _i = 0
     while ( _i < ArrayLength(_gains) ) {
-        if ( _t != "" ) { _t = _t + " and " }
-        _t = _t + String(_gains[_i].n) + " " + ItemGetName(_gains[_i].item)
+        let _n = String(_gains[_i].n)
+        let _name = ItemGetName(_gains[_i].item)
+        let _and = " and "
+        let _one = _n + " " + _name
+        if ( _lang == "ko" ) {
+            _and = ", "
+            _one = _name + " " + _n + "개"
+        }
+        if ( _lang == "zh" ) {
+            _and = "和"
+            _one = _n + "个" + _name
+        }
+        if ( _t != "" ) { _t = _t + _and }
+        _t = _t + _one
         _i += 1
     }
     return _t
@@ -515,9 +555,13 @@ fs_deliver = func() {
     if ( _done > 0 ) {
         fs_weight()
         if ( _waiting == 0 ) {
-            fs_tell("Items from your scrapping are in your bag now.")
+            fs_tell("Items from your scrapping are in your bag now.",
+                "폐기로 얻은 물품을 가방에 넣었습니다.",
+                "分解所得的物品已放入背包。")
         } else {
-            fs_tell("Some items from your scrapping are in your bag now; the rest still don't fit.")
+            fs_tell("Some items from your scrapping are in your bag now; the rest still don't fit.",
+                "폐기로 얻은 물품 일부를 가방에 넣었습니다. 나머지는 아직 공간이 부족합니다.",
+                "分解所得的部分物品已放入背包，其余的仍然放不下。")
         }
     }
     return _done
@@ -591,13 +635,13 @@ fs_save_screen = func() {
     return undefined
 }
 
--- There is room for the scrap in _gains once _loot is gone; "" or the first that doesn't fit. A kind that
+-- There is room for the scrap in _gains once _loot is gone; undefined or the first of _gains that doesn't fit. A kind that
 -- needs new stacks must fit beside what is in the bag now, or all of them in the cells _loot leaves
 -- (scrap is 1x1). Two kinds that fit only one at a time: the rest is kept for later.
 fs_no_room = func(_loot, _gains, _where) {
     let _new = 0
     let _small = true
-    let _bad = ""
+    let _bad = undefined
     let _i = 0
     while ( _i < ArrayLength(_gains) ) {
         let _g = _gains[_i]
@@ -609,17 +653,17 @@ fs_no_room = func(_loot, _gains, _where) {
         let _rest = Max(0, _g.n - _merge)
         _new += Ceil(_rest / _lim)
         if ( fs_cells(_g.item) != 1 ) { _small = false }
-        if ( (_rest > 0) and (_bad == "") ) {
+        if ( (_rest > 0) and (_bad == undefined) ) {
             -- the check counts the part-filled stacks: ask for them too, so it says yes only when the
             -- new stacks fit
             if ( InventoryHasSpace(_g.item, _rest + fs_partial_room(_g.item)) == false ) {
-                _bad = String(_g.n) + " " + ItemGetName(_g.item)
+                _bad = _g
             }
         }
         _i += 1
     }
-    if ( (_bad != "") and _small and (_where == "player inventory") and (StructGet(_loot, "placement") == "player inventory") ) {
-        if ( _new <= fs_cells(StructGet(_loot, "item")) ) { _bad = "" }
+    if ( (_bad != undefined) and _small and (_where == "player inventory") and (StructGet(_loot, "placement") == "player inventory") ) {
+        if ( _new <= fs_cells(StructGet(_loot, "item")) ) { _bad = undefined }
     }
     return _bad
 }
@@ -632,7 +676,8 @@ fs_cells = func(_id) {
     return _s[0] * _s[1]
 }
 
-fs_count_text = func(_back) {
+-- "2 parts and 30 rounds" in the language _lang; "" when nothing comes back
+fs_count_text = func(_lang, _back) {
     let _parts = 0
     let _rounds = 0
     let _i = 0
@@ -644,14 +689,62 @@ fs_count_text = func(_back) {
         }
         _i += 1
     }
-    let _t = ""
-    if ( _parts == 1 ) { _t = "1 part" }
-    if ( _parts > 1 ) { _t = String(_parts) + " parts" }
-    if ( _rounds > 0 ) {
-        if ( _t != "" ) { _t = _t + " and " }
-        _t = _t + String(_rounds) + " rounds"
+    let _p = String(_parts) + " parts"
+    if ( _parts == 1 ) { _p = "1 part" }
+    let _and = " and "
+    let _r = String(_rounds) + " rounds"
+    if ( _lang == "ko" ) {
+        _p = "부착물 " + String(_parts) + "개"
+        _and = "와 "
+        _r = "탄약 " + String(_rounds) + "발"
     }
-    return _t
+    if ( _lang == "zh" ) {
+        _p = String(_parts) + "个配件"
+        _and = "和"
+        _r = String(_rounds) + "发弹药"
+    }
+    if ( _parts < 1 ) {
+        _p = ""
+        _and = ""
+    }
+    if ( _rounds <= 0 ) { return _p }
+    return _p + _and + _r
+}
+
+-- The notice for a scrap: _q of _name and _parts of its parts became _gains; _back comes back, or
+-- (_later) some of it waits for room.
+fs_result_text = func(_lang, _name, _q, _parts, _gains, _back, _later) {
+    let _g = fs_gains_text(_lang, _gains)
+    let _b = fs_count_text(_lang, _back)
+    let _t = ""
+    if ( _lang == "ko" ) {
+        _t = _name
+        if ( _q > 1 ) { _t = _t + " " + String(_q) + "개" }
+        if ( _parts > 0 ) { _t = _t + " 및 부착물 " + String(_parts) + "개" }
+        _t = _t + " 폐기 완료. " + _g + "를 얻었습니다."
+        if ( _later ) { return _t + " 나머지는 소지품 화면을 닫고 가방에 공간이 생기면 들어옵니다." }
+        if ( _b != "" ) { _t = _t + " " + _b + "도 돌려받았습니다." }
+        return _t
+    }
+    if ( _lang == "zh" ) {
+        _t = "已分解"
+        if ( _q > 1 ) { _t = _t + String(_q) + "个" }
+        _t = _t + _name
+        if ( _parts > 0 ) { _t = _t + "和" + String(_parts) + "个配件" }
+        _t = _t + "，获得" + _g
+        if ( _later ) { return _t + "。其余物品会在关闭物品栏且背包有空间后放入。" }
+        if ( _b != "" ) { _t = _t + "，并退回" + _b }
+        return _t + "。"
+    }
+    _t = "Scrapped "
+    if ( _q > 1 ) { _t = _t + String(_q) + " " }
+    _t = _t + _name
+    if ( _parts == 1 ) { _t = _t + " and its 1 part" }
+    if ( _parts > 1 ) { _t = _t + " and its " + String(_parts) + " parts" }
+    _t = _t + ": +" + _g
+    if ( _later ) { return _t + ". The rest comes once your bag has room (inventory closed)." }
+    if ( _b != "" ) { _t = _t + ", and its " + _b + " back" }
+    return _t + "."
 }
 
 -- _act is the row picked: FS_ACTION, or FS_ALL (a gun's parts are scrapped with it)
@@ -659,7 +752,7 @@ fs_scrap = func(_loot, _act) {
     let _item = StructGet(_loot, "item")
     let _name = ItemGetName(_item)
     if ( fs_ready() == false ) {
-        fs_say("Field Scrap is off: " + fs_fail + ".")
+        fs_say_off()
         return undefined
     }
     let _where = fs_where(_loot)
@@ -667,13 +760,17 @@ fs_scrap = func(_loot, _act) {
         fs_log("probe: Scrap on " + _item + " at " + _where + " (placement " + String(StructGet(_loot, "placement")) + ", fields " + String(StructGetNames(_loot)) + ", inventory open " + String(InventoryIsOpen()) + ")")
     }
     if ( fs_in_list(FS_NOT_HERE, _where) ) {
-        fs_say("Only items you carry or find in a raid can be scrapped: not a trader's or the stash's.")
+        fs_say("Only items you carry or find in a raid can be scrapped: not a trader's or the stash's.",
+            "소지하거나 레이드에서 찾은 물품만 폐기할 수 있습니다. 상인과 보관함의 물품은 폐기할 수 없습니다.",
+            "只能分解自己携带或在突袭中找到的物品，商人和库存中的物品不能分解。")
         return undefined
     }
     if ( CoopIsActive() ) {
         let _in_box = (StructGet(_loot, "placement") == "other inventory")
         if ( (CoopIsHost() == false) and ((fs_own_place(_where) == false) or _in_box) ) {
-            fs_say("In co-op only the host scraps items in containers: move it to your bag first.")
+            fs_say("In co-op only the host scraps items in containers: move it to your bag first.",
+                "협동에서는 호스트만 컨테이너 안의 물품을 폐기할 수 있습니다. 먼저 가방으로 옮기세요.",
+                "合作中只有主机能分解容器里的物品：请先移到背包。")
             return undefined
         }
     }
@@ -682,52 +779,63 @@ fs_scrap = func(_loot, _act) {
     -- a stack is scrapped whole, as in the hideout; the amount counts every item in it. Guns don't
     -- stack in the game, and their parts come back per gun: a gun stack (another mod's) is refused.
     if ( (_q != 1) and (ItemGetCategory(_item) == "weapon") ) {
-        fs_say("Scrap one gun at a time: split the stack first.")
+        fs_say("Scrap one gun at a time: split the stack first.",
+            "총기는 한 번에 하나만 폐기할 수 있습니다. 먼저 스택을 나누세요.",
+            "一次只能分解一把枪：请先分开。")
         return undefined
     }
-    let _what = _name
-    if ( _q > 1 ) { _what = String(_q) + " " + _name }
     if ( StructGet(_loot, "fs_scrap_protected") == true ) {
-        fs_say(_name + " is protected from scrapping.")
+        fs_say(_name + " is protected from scrapping.",
+            _name + ": 폐기되지 않도록 보호된 물품입니다.",
+            _name + "已受保护，无法分解。")
         return undefined
     }
     let _ft = StructGet(fs_fn, "item_get_scrap")
     let _type = _ft(_item)
     if ( IsString(_type) == false ) { _type = "none" }
     if ( _type == "none" ) {
-        fs_say(_name + " can't be scrapped.")
+        fs_say(_name + " can't be scrapped.",
+            _name + ": 폐기할 수 없는 물품입니다.",
+            _name + "无法分解。")
         return undefined
     }
     let _sid = fs_scrap_item(_type)
     if ( _sid == undefined ) {
-        fs_say(_name + " can't be scrapped: the game has no scrap item for it.")
+        fs_say(_name + " can't be scrapped: the game has no scrap item for it.",
+            _name + ": 해당하는 폐기물이 게임에 없어 폐기할 수 없습니다.",
+            _name + "无法分解：游戏中没有对应的废料。")
         return undefined
     }
     let _amt = fs_amount(_loot, _type)
     if ( _amt < 1 ) {
-        fs_say(_name + " can't be scrapped: the game gives no amount for it.")
+        fs_say(_name + " can't be scrapped: the game gives no amount for it.",
+            _name + ": 폐기물 수량이 정해져 있지 않아 폐기할 수 없습니다.",
+            _name + "无法分解：游戏没有给出废料数量。")
         return undefined
     }
     let _back = []
     if ( ItemGetCategory(_item) == "weapon" ) { _back = fs_returns(_loot) }
     let _gains = []
     fs_gain(_gains, _sid, _amt)
+    let _parts = 0
     if ( _act == FS_ALL ) {
         let _p = fs_scrap_parts(_back, _gains)
         _back = _p.back
-        if ( _p.parts == 1 ) { _what = _what + " and its 1 part" }
-        if ( _p.parts > 1 ) { _what = _what + " and its " + String(_p.parts) + " parts" }
+        _parts = _p.parts
     }
-    let _gtext = fs_gains_text(_gains)
 
     fs_save_screen()
     let _bad = fs_no_room(_loot, _gains, _where)
-    if ( _bad != "" ) {
-        fs_say("Not enough room in your bag for " + _bad + ".")
+    if ( _bad != undefined ) {
+        fs_say("Not enough room in your bag for " + fs_gains_text("en", [_bad]) + ".",
+            "가방 공간이 부족합니다: " + fs_gains_text("ko", [_bad]),
+            "背包空间不足，放不下" + fs_gains_text("zh", [_bad]) + "。")
         return undefined
     }
     if ( LootTake(_loot) == false ) {
-        fs_say(_name + " can't be taken from there: move it to your bag first.")
+        fs_say(_name + " can't be taken from there: move it to your bag first.",
+            _name + ": 여기서는 꺼낼 수 없습니다. 먼저 가방으로 옮기세요.",
+            "无法从那里取出" + _name + "：请先移到背包。")
         if ( FS_PROBE ) { fs_log("probe: LootTake refused " + _item + " at " + _where) }
         return undefined
     }
@@ -745,16 +853,11 @@ fs_scrap = func(_loot, _act) {
     }
     if ( ArrayLength(_left) > 0 ) { fs_owe(_left) }
     fs_weight()
-    let _t = "Scrapped " + _what + ": +" + _gtext
-    if ( ArrayLength(_left) > 0 ) {
-        _t = _t + ". The rest comes once your bag has room (inventory closed)."
-    } else {
-        let _bt = fs_count_text(_back)
-        if ( _bt != "" ) { _t = _t + ", and its " + _bt + " back" }
-        _t = _t + "."
-    }
-    fs_tell(_t)
-    fs_log("scrapped " + _item + " x" + String(_q) + " from " + _where + " (" + _act + "): " + _gtext + ", back " + String(ArrayLength(_back)) + ", left " + String(ArrayLength(_left)))
+    let _later = (ArrayLength(_left) > 0)
+    fs_tell(fs_result_text("en", _name, _q, _parts, _gains, _back, _later),
+        fs_result_text("ko", _name, _q, _parts, _gains, _back, _later),
+        fs_result_text("zh", _name, _q, _parts, _gains, _back, _later))
+    fs_log("scrapped " + _item + " x" + String(_q) + " from " + _where + " (" + _act + "): " + fs_gains_text("en", _gains) + ", back " + String(ArrayLength(_back)) + ", left " + String(ArrayLength(_left)))
     return undefined
 }
 
@@ -767,7 +870,9 @@ fs_hub_scrap = func(_loot) {
     if ( _open != undefined ) {
         _open("scrap", _loot)
     } else {
-        fs_say("In the hideout the game's own Scrap works: open the menu again.")
+        fs_say("In the hideout the game's own Scrap works: open the menu again.",
+            "기지에서는 게임의 기본 스크랩을 사용합니다. 메뉴를 다시 여세요.",
+            "在地堡中请使用游戏自带的分解：请重新打开菜单。")
     }
     return undefined
 }
@@ -850,6 +955,18 @@ fs_covers = func(_item) {
     return false
 }
 
+-- The "Scrap with parts" row, under its name in the player's language
+fs_add_all_row = func() {
+    let _name = fs_t(FS_ALL, FS_ALL_KO, FS_ALL_ZH)
+    ItemActionAdd(_name, FS_ALL_MATCH)
+    fs_all_row = _name
+    return undefined
+}
+
+fs_is_all = func(_action) {
+    return (_action == FS_ALL) or (_action == FS_ALL_KO) or (_action == FS_ALL_ZH)
+}
+
 -- A Scrap row on each scrappable item (outside the hideout, with the Forge at level 3), or none. The rows need the game's data:
 -- until it can be read they are only wanted, and the mod's clock adds them.
 fs_register = func(_on) {
@@ -860,7 +977,7 @@ fs_register = func(_on) {
             -- no rows: say why once (the game's own rows stay as they are)
             if ( (fs_tried) and (fs_told_off == false) ) {
                 fs_told_off = true
-                fs_say("Field Scrap is off: " + fs_fail + ".")
+                fs_say_off()
             }
             return undefined
         }
@@ -884,15 +1001,14 @@ fs_register = func(_on) {
             _i += 1
         }
         -- one row for all guns; one that can't be scrapped (none in the game) is told so when picked
-        if ( fs_all_row == false ) {
-            ItemActionAdd(FS_ALL, FS_ALL_MATCH)
-            fs_all_row = true
-        }
+        if ( fs_all_row == "" ) { fs_add_all_row() }
         fs_registered = true
         fs_log("Scrap row on " + String(_plan.items) + " items (" + String(ArrayLength(fs_rows)) + " rows)")
         if ( (ArrayLength(fs_rows) == 0) and (fs_told_off == false) ) {
             fs_told_off = true
-            fs_say("Field Scrap is off: the game's item list could not be read.")
+            fs_say("Field Scrap is off: the game's item list could not be read.",
+                "Field Scrap이 꺼져 있습니다: 게임의 물품 목록을 읽지 못했습니다.",
+                "Field Scrap已关闭：无法读取游戏的物品列表。")
         }
     } else {
         fs_want_rows = false
@@ -901,8 +1017,8 @@ fs_register = func(_on) {
             ItemActionRemove(FS_ACTION, fs_rows[_i])
             _i += 1
         }
-        if ( fs_all_row ) { ItemActionRemove(FS_ALL, FS_ALL_MATCH) }
-        fs_all_row = false
+        if ( fs_all_row != "" ) { ItemActionRemove(fs_all_row, FS_ALL_MATCH) }
+        fs_all_row = ""
         fs_rows = []
         fs_id_set = {}
         fs_cat_set = {}
@@ -989,8 +1105,19 @@ EventAssignFunction("inventory_item_hover", func(_loot, _where) {
     return undefined
 })
 
+-- the "Scrap with parts" row takes its name in the new language (the game translates "Scrap" itself)
+EventAssignFunction("language_changed", func(_language) {
+    if ( (fs_all_row != "") and (fs_all_row != fs_t(FS_ALL, FS_ALL_KO, FS_ALL_ZH)) ) {
+        ItemActionRemove(fs_all_row, FS_ALL_MATCH)
+        fs_all_row = ""
+        fs_add_all_row()
+    }
+    return undefined
+})
+
 EventAssignFunction("item_action", func(_loot, _action) {
-    if ( (_action != FS_ACTION) and (_action != FS_ALL) ) { return undefined }
+    let _all = fs_is_all(_action)
+    if ( (_action != FS_ACTION) and (_all == false) ) { return undefined }
     if ( IsStruct(_loot) == false ) { return undefined }
     let _item = StructGet(_loot, "item")
     if ( IsString(_item) == false ) { return undefined }
@@ -999,9 +1126,13 @@ EventAssignFunction("item_action", func(_loot, _action) {
     -- items it gave the row (outside the hideout), or, in the hideout, for an item that row was on
     fs_start_timer()
     let _mine = fs_covers(_item)
-    if ( _action == FS_ALL ) { _mine = (ItemGetCategory(_item) == "weapon") }
+    let _act = FS_ACTION
+    if ( _all ) {
+        _act = FS_ALL
+        _mine = (ItemGetCategory(_item) == "weapon")
+    }
     if ( _mine ) {
-        if ( GameIsInHub() ) { fs_hub_scrap(_loot) } else { fs_scrap(_loot, _action) }
+        if ( GameIsInHub() ) { fs_hub_scrap(_loot) } else { fs_scrap(_loot, _act) }
     }
     return undefined
 })

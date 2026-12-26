@@ -345,3 +345,17 @@ same item, quantity under `item_get_stack_max`; the stack joined keeps its own f
 - Tests: `tests/test_stack.py` (incl. share failure on either page, lost reply, held stack,
   full stash, v1.3.1 host/guest). The conservation fuzzers give stackables durability 100 three
   times in four so deposits join, and print the number of joins.
+
+## Languages (v1.4.0, v1.3.4)
+
+- English, Korean (`korean`, and `corean` of the Vanilla Korean Translation Revision mod) and
+  Simplified Chinese; any other language gets English. `SsT(en, ko, zh)` picks the text when it is
+  shown, on the machine that shows it. Shared state, journals and answers carry codes only.
+- `SsSay(en, ko, zh)` logs the English text and shows the player's.
+- The menu entry's name is its label. English keeps the descriptor `shared_stash_coop.put`
+  (lang/english.csv); Korean and Chinese are plain-text names, because rows for a language another mod
+  adds may not stick. `item_action` takes all three.
+- `language_changed` renames the menu entry (only if it is in the menu) and the old key, and drops the
+  message on the panel. `enter_hub` sets both again, for a language added after this mod was loaded.
+- BoldPixels has only Latin letters: Korean and Chinese labels are measured and drawn in the game's font.
+- Tests: `tests/test_lang.py`.

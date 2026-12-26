@@ -20,7 +20,7 @@
 -- have been grown and read back.
 
 bs_name = "Basement Slots (No Patch)"   -- must match meta.ini name (the game's mod registry key)
-bs_version = "v0.1.1"
+bs_version = "v0.1.2"
 bs_id = "basement_slots_np"             -- must match meta.ini id (ModLog writes mod_logs/<id>.log)
 
 bs_base_count = 7    -- the game's slots: 0..6
@@ -62,6 +62,7 @@ bs_fn = {}
 bs_obj = -1
 bs_shadow = -1          -- obj_object_shadow: made by the hideout's room code, after its instances' Create
 bs_walls_added = false   -- walls and lights were added since the mods last loaded
+bs_hatched = false       -- the hatches were added on this hideout entry
 
 bs_needed_api = ["variable_global_get", "variable_global_set", "asset_get_index", "method", "is_method", "is_array", "is_real", "array_length", "array_set", "instance_create_depth", "instance_number", "instance_find", "instance_exists", "variable_instance_get", "variable_instance_set"]
 bs_needed_fns = ["base_load", "base_slots_rebuild", "scr_save_skill_and_base"]
@@ -69,6 +70,21 @@ bs_needed_fns = ["base_load", "base_slots_rebuild", "scr_save_skill_and_base"]
 bs_log = func(_text) {
     ModLog(bs_version + " | " + _text)
     ShowDebugMessage("[Basement Slots] " + _text)
+}
+
+-- The game's language: "ko", "zh" or "en". "corean" is the Vanilla Korean Translation Revision mod's.
+bs_lang = func() {
+    let _l = LanguageGetCurrent()
+    if (_l == "korean") or (_l == "corean") { return "ko" }
+    if _l == "chinese_simplified" { return "zh" }
+    return "en"
+}
+
+bs_t = func(_en, _ko, _zh) {
+    let _l = bs_lang()
+    if _l == "ko" { return _ko }
+    if _l == "zh" { return _zh }
+    return _en
 }
 
 bs_stop = func(_why) {
@@ -527,9 +543,15 @@ bs_go_up = func(_id, _player) {
     PlayerSetPosition(bs_land_up_x, bs_land_up_y)
 }
 
+-- The [F] rows. Adding one again changes its label.
+bs_prompts = func() {
+    InteractableAdd("bs_down", bs_down_x, bs_down_y, bs_hatch_radius, bs_t("Climb down to the basement", "지하실로 내려가기", "下到地下室"), bs_go_down)
+    InteractableAdd("bs_up", bs_up_x, bs_up_y, bs_hatch_radius, bs_t("Climb up to the bunker", "벙커로 올라가기", "返回地堡"), bs_go_up)
+}
+
 bs_hatches = func(_visuals) {
-    InteractableAdd("bs_down", bs_down_x, bs_down_y, bs_hatch_radius, "Climb down to the basement", bs_go_down)
-    InteractableAdd("bs_up", bs_up_x, bs_up_y, bs_hatch_radius, "Climb up to the bunker", bs_go_up)
+    bs_prompts()
+    bs_hatched = true
     if _visuals {
         ObjectSpawn("bs_hatch", bs_down_x, bs_down_y)
         ObjectSpawn("bs_hatch", bs_up_x, bs_up_y)
@@ -542,6 +564,7 @@ bs_hatches = func(_visuals) {
 
 bs_setup = func(_from_init) {
     bs_fail = ""
+    bs_hatched = false
     if !GameIsInHub() { return false }
     bs_log("setup (" + RoomGetCurrent() + ", after a mods reload: " + bs_yes(_from_init) + ")")
     if bs_get_api() == undefined { return false }
@@ -606,6 +629,10 @@ bs_on_enter_hub = func() {
 }
 
 EventAssignFunction("enter_hub", bs_on_enter_hub)
+
+EventAssignFunction("language_changed", func(_language) {
+    if bs_hatched and GameIsInHub() { bs_prompts() }
+})
 
 -- The basement lies in the right-hand part of r_hub, which the game counts as the shooting range.
 FilterAssignFunction("is_in_shooting_range", func(_value, _x, _y) {

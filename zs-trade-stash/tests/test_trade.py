@@ -1,6 +1,7 @@
 """python -B -m unittest discover -s tests   (no third-party packages)"""
 import json
 import random
+import re
 import unittest
 from collections import Counter
 
@@ -21,6 +22,52 @@ def tabs():
             [item("m4", 1, 0, mods={"scope": "acog", "mag": "m30"}, ammo_id="556", ammo_quantity=12.0, jammed=True,
                   mod_data={"paint": 3}), item("soup", 1, 30, created_from_player=True), item("wires", 4, 40)],
             []]
+
+
+LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2}
+BAG = ("Bag", "가방", "背包")
+# Every notice, as the player sees it: (English, Korean, Simplified Chinese).
+NOTICES = {
+    "failed": ("Trade From Stash stopped. Your bag and stash are as last saved.",
+               "Trade From Stash가 중단됐습니다. 가방과 보관함은 마지막으로 저장된 상태입니다.",
+                "Trade From Stash 已停止。背包和库存保持上次保存时的状态。"),
+    "tables": ("Finish the deal or clear both tables first.", "먼저 거래를 끝내거나 양쪽 거래 칸을 비우세요.",
+                "请先完成交易，或清空买卖两侧的物品。"),
+    "no gear": ("Equip something first: with no gear at all your stash can't be shown here safely.",
+                "먼저 장비를 하나 이상 착용하세요. 장비가 없으면 여기서 보관함을 안전하게 열 수 없습니다.",
+                "请先装备至少一件物品。没有任何装备时，无法在此安全显示库存。"),
+    "collect": ("Collect works with your bag or at the stash, not while a tab is shown here.",
+                "보관함 페이지를 보는 동안에는 '수거'를 쓸 수 없습니다. 가방으로 돌아가거나 보관함에서 사용하세요.",
+                "显示库存页时无法使用“领取”。请切回背包，或打开库存后使用。"),
+    "rival": ("Trade From Stash is off: Sell from Stash is enabled too: use only one of the two.",
+              "Sell from Stash가 켜져 있어 Trade From Stash가 꺼졌습니다. 둘 중 하나만 사용하세요.",
+                "Trade From Stash 已关闭。Sell from Stash 也已启用，请只使用其中一个。"),
+    "no function": ("Trade From Stash is off: the game's function db_write was not found.",
+                    "Trade From Stash가 꺼졌습니다. 필요한 게임 기능을 찾지 못했습니다.",
+                "Trade From Stash 已关闭。未找到所需的游戏功能。"),
+    "no bridge": ("Trade From Stash is off: the game's GML interface was not found.",
+                  "Trade From Stash가 꺼졌습니다. 필요한 게임 기능을 찾지 못했습니다.",
+                "Trade From Stash 已关闭。未找到所需的游戏功能。"),
+}
+
+
+def situation(name, lang):
+    """A game that has just shown the notice."""
+    how = {"rival": {"rival": True}, "no function": {"missing": ("db_write",)}, "no bridge": {"bridge": False}}
+    stash = [[item("scrap_box", 1, 0, container_amount=0.0, holds="wires")]] if name == "collect" else tabs()
+    g = Game(bag()[3:] if name == "no gear" else bag(), stash, lang=lang, **how.get(name, {}))
+    g.trade()
+    if name == "tables":
+        g.move(g.find("bread"), "sell inventory")
+    if name not in how:
+        g.press(1)
+    if name == "collect":
+        g.menu(g.find("scrap_box"), "Collect")
+    if name == "failed":
+        g.fail = {"ui_convert_loot_to_element": g.calls["ui_convert_loot_to_element"] + 2}
+        g.press(0)
+        g.draw(2)
+    return g
 
 
 class Trade(unittest.TestCase):
@@ -53,6 +100,38 @@ class Trade(unittest.TestCase):
             g.trade()
             g.draw()
             self.assertIn(label, g.buttons, lang)
+
+    def test_every_notice_in_every_language(self):
+        for lang, at in LANGUAGES.items():
+            for name, texts in NOTICES.items():
+                with self.subTest(lang=lang, notice=name):
+                    g = situation(name, lang)
+                    self.assertEqual(g.notices, [texts[at]])
+                    self.assertTrue(any(line.endswith("| " + texts[0]) for line in g.logs))   # the log stays English
+                    self.assertLessEqual(len(texts[at]), 200)
+                    if at:
+                        rest = texts[at].replace("Trade From Stash", "").replace("Sell from Stash", "")
+                        self.assertEqual(re.findall("[A-Za-z]{2,}", rest), [])
+
+    def test_texts_follow_a_switch_of_language(self):
+        g = Game(bag(), tabs())
+        g.trade()
+        g.move(g.find("bread"), "sell inventory")
+        for lang, at in list(LANGUAGES.items()) * 2:
+            g.lang = lang
+            g.fire("language_changed", lang)
+            g.draw()
+            self.assertEqual(g.buttons, [BAG[at], "1", "2", "3"], lang)
+            g.press(1)
+            self.assertEqual(g.notices[-1], NOTICES["tables"][at], lang)
+        # the off notice is worded when it shows, once per visit to the hideout
+        g = Game(bag(), tabs(), rival=True)
+        for lang, at in LANGUAGES.items():
+            g.lang = lang
+            g.fire("enter_hub")
+            g.trade()
+            self.assertEqual(g.notices[-1], NOTICES["rival"][at], lang)
+            g.close()
 
     def test_a_tab_is_shown_whole_and_in_its_place(self):
         g = Game(bag(), tabs())
