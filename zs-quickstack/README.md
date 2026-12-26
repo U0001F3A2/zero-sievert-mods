@@ -82,6 +82,11 @@ This may move items between tabs and change which tabs match next time you use F
 
 - Added Simplified Chinese text and polished the Korean.
 
+**0.1.7**
+
+- An item you protected with Quality of Life and unprotected again is stored like any other.
+- Korean text also shows with the Vanilla Korean Translation Revision mod.
+
 **0.1.6**
 
 - Items new to the stash are stored on the first tab with room.

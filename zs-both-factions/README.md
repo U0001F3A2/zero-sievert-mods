@@ -18,7 +18,7 @@ mod manager and turn Dual Factions off.
 
 ## First test in the game
 1. Load the save, then read `%LOCALAPPDATA%\ZERO_Sievert\mod_logs\both_factions_np.log`. It should say
-   `loaded v0.1.0` and then `loaded: Green Army ... Crimson ...`, with no `stopped:` line.
+   `loaded v0.2.0` and then `loaded: Green Army ... Crimson ...`, with no `stopped:` line.
 2. Join one side at 450. The other side's reputation must stay where it was.
 3. Turn in a quest or trade with the other side: its reputation must go up.
 4. At 450, talk to the other leader: the Join row shows and joining works. Both leaders are in the hideout; the

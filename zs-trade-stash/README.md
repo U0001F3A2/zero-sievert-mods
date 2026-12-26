@@ -34,6 +34,10 @@ The tests run the mod's script against a model of the game. They do not run the 
 
 - Added Simplified Chinese text and polished the Korean.
 
+**0.1.1**
+
+- Korean text also shows with the Vanilla Korean Translation Revision mod.
+
 **0.1.0**
 
 - First version.

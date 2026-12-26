@@ -104,8 +104,8 @@ your own, and in a session you see the host's. A player who hosts another time b
 
 ## First test in the game
 
-This mod has been tested only in a simulator of the game's mod interface. Version 1.3's
-empty-page rule has not run in the game yet. Back up your saves, then check these in order and send
+Earlier versions have been played in co-op. The stacking in v1.4.0 has only been tested in a simulator of
+the game's mod interface. Back up your saves, then check these in order and send
 `mod_logs\shared_stash_coop.log` either way.
 
 **1. The shared page over an empty stash page (solo).**
@@ -140,6 +140,11 @@ to the guest's bag within about 2 seconds.
 **4. Two players.** The guest's panel says "Shared stash of <host>". The guest puts an item in
 and the host sees it; the host takes it out. The guest leaves and joins again: the stash is
 unchanged.
+
+## Tests
+
+`python -B -m unittest discover -s tests` runs the mod's script in the simulator (`tools/zsmock.py`). It takes a
+few minutes.
 
 ## If something goes wrong
 

@@ -77,10 +77,10 @@ stay vanilla. The reinforcement ("+N") is kept in this mod's per-save data (File
    the mod sets the limit again with the game's own formula:
    `max(inventory_calculate_max_weight(backpack) + carry_weight modifiers, 0)`.
 
-The bonus table in `mod/init.script` is generated from the game's own bytecode:
+The bonus table in `mod/init.script` is generated from the game's own numbers. The first step needs a
+disassembly of `lista_skill_factor`, which is not included, and a `tests/data` folder:
 
 ```
-node dis3.js <game>/VM/data.win gml_Script_lista_skill_factor > lista_skill_factor.dis
 python -I tools/extract_lsf.py lista_skill_factor.dis     # -> tests/data/*.json
 python -I tools/gen_table.py                               # -> the @@TABLE block in init.script
 python -I tools/gen_table.py --check                       # exit 1 if they differ

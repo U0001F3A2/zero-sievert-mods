@@ -32,7 +32,12 @@ Module Reinforcement's tests also need data read out of the game, which is not i
 
 ## License
 
-[MIT](LICENSE), except the BoldPixels font in `zs-shared-stash/mod/fonts`: BoldPixels by
+[MIT](LICENSE), except the BoldPixels font in `zs-shared-stash/mod/fonts`: BoldPixels (unmodified) by
 [YukiPixels](https://yukipixels.itch.io/boldpixels), [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+Game text, names and numbers quoted here, and the parts of `mr_site_built.ui` that follow the game's own screen files,
+belong to the makers of ZERO Sievert and are not covered by the MIT license.
+
+Thanks to Stupidboy's Quality of Life mod, which showed how a mod can reach the game's own functions.
 
 These are unofficial fan mods, not affiliated with the makers of ZERO Sievert.

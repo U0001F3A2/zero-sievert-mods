@@ -94,7 +94,6 @@ loop over the array length. On entering the hideout, the mod:
     language, after a switch, and with no basement; the move up when the basement can't be set up; and a
     check that the model closes on a bad slot.
   - The model also fails a rebuild run while the room is still being made, as the game does.
-  - 16 deliberate breakages of the mod are each caught by at least one scenario.
   - Run them with `python -I tests/test_basement.py`.
   - The tests prove the mod's logic against the model. Only a run in the game proves the model.
 - `tools/make_icon.py`: writes `mod/icon.png`.

@@ -30,7 +30,7 @@ Target: ZERO Sievert 1.5.1, Mod API 5 (Catspeak). Facts below cite the official 
 3. **Remove first, journal locally.** A deposit takes the item off the screen first, journals it
    in the client's own `FileData`, then calls the host. A withdrawal is journalled before the call.
    Unresolved journal entries are retried with the same op id whenever that host is reachable.
-4. **UI = a mod-drawn panel** on the stash screen (and on the trader screen), toggled by a
+4. **UI = a mod-drawn panel** on the stash screen (and on the trader screen; superseded in v1.3), toggled by a
    "Shared stash" button placed right below the personal stash grid. Drop an item on the panel to
    deposit; click an item in the panel to withdraw it to the bag. 5 pages × 8×11 cells.
 5. **Selling / building**: vanilla consumes only what the player carries or keeps, so the mod
@@ -259,15 +259,14 @@ game's grids; no free 512 x 704 area exists on the 1920 x 1080 inventory screen)
   so wherever it is let go the game puts the item back (documented), and the drop is not taken as
   a deposit. Shift-click and right-click on the hidden item are not covered if the hold doesn't work.
 - `SS_PROBE` logs each press on the panel, whether input was held, and any drag the game began
-  there (`probe:` lines). Turn it off before the Workshop upload.
+  there (`probe:` lines).
 
 ## The shared page only over an empty stash page (v1.3)
 
 The in-game log of v1.1.1 settled it: a press on the panel also reaches the game's stash grid under
 it, and the game picks up the item there (PlayerSetInputLocked and MouseOverModUi don't stop it;
 the docs of item_dropped_on_mod_ui say to "draw your drop area away from the game's own grids").
-v1.2's own container screen (ContainerOpen on a key item) was dropped after testing; it is kept in
-`archive/v1.2.0/`.
+v1.2's own container screen (ContainerOpen on a key item) was dropped after testing.
 
 - The panel is shown only on the stash screen (StashIsOpen), never on a trader's screen or the bag
   alone, and only while the stash page the screen shows is empty: `stash_page_draw` names the
@@ -291,8 +290,7 @@ v1.2's own container screen (ContainerOpen on a key item) was dropped after test
   so its menu shows. The old key can't be put in.
 - Not handled: a save holding a v1.2.0 shared page still open or being written back (lease, staged
   page or commit). Under v1.3 such a page's take would be forgotten (Codex, v1.3 review #1). v1.2.0
-  was a local test build only; the one save that ran it (slot 1, 2026-12-20) holds no lease, staged
-  page or pending transfer, so nothing needs migrating.
+  was a local test build only, so nothing needs migrating.
 - The stash screen's layout is in the game's `VM/ZS_vanilla/ui/inventory_stash.ui`: the grid, the
   stash's name (text), the 14 page tabs (1752..1816, from y 148 every 56), Store All (below the
   grid, left; Enter too: it fills the shown page, which closes the panel) and the two Sort buttons.
@@ -312,7 +310,7 @@ v1.2's own container screen (ContainerOpen on a key item) was dropped after test
 ## Stacking deposits (v1.4.0)
 
 Asked for in play: every deposit made a new entry, so the stash filled with many small stacks of
-one item (a guest's log showed 28 entries of scrap_food). The host's `put` now tops up stacks of
+one item (28 entries of scrap_food in one case). The host's `put` now tops up stacks of
 the same item first, as the game's Store All and shift-click do (`FindEmptyPlace` with merging on:
 same item, quantity under `item_get_stack_max`; the stack joined keeps its own fields).
 
