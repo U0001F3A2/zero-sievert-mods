@@ -1,0 +1,285 @@
+// Module Reinforcement: the build screen's body for a built slot. While the mod runs it points
+// "ZS_vanilla/ui/base_site_built.ui" here (and back when it stops). This file builds what that one builds, with two
+// additions for a module at its top level that the mod can reinforce: the card shows the next reinforcement (Now / Next
+// level / the materials with have and need) and an Upgrade button sits where the game's own (hidden at the top level)
+// would be, with a Track toggle left of it. They come from plain values the mod writes into data: data.mr_cards[module] =
+// { mrRev, mrWidth, mrLayout, mrLabel, mrCan, mrRect, mrTrackRect, mrTrackLabel }, data.mr_tracked (on/off per module) and
+// data.mr_track_draw (the game's toggle draw; undefined: no Track). The mod writes an array or undefined to mr_cards,
+// and each card with all its fields (mrRect and mrTrackRect may be undefined). Anything
+// missing, stale or from a mod that stopped (data.mr_dead past 30): the vanilla card
+// and no button. A click only writes data.mr_buy; the mod checks and pays in its own step.
+// data.mr_body tells the mod this file runs: 1 (and the card again in every draw), or 2 for an older build screen
+// without the kit, where the card stays the game's and the mod goes back to its [F] rows. data.mr_drawn is the revision
+// the card drew last (-1: the game's card): the mod buys only that one. The button keeps the revision it showed when
+// pressed: a release on another one (the mod bought meanwhile, with Enter) buys nothing.
+// One top-level element and no identifier on it: it takes the replaced box's place and its name ("site body").
+data.base_card_module = BaseGetModule(data.base_slot_selected)
+if (data.mr_dead == undefined) {
+	data.mr_dead = 1000
+}
+// the button's place, as the mod sized it for its label (else the game's Upgrade place)
+var mrvRect = UxSiteRect("site build")
+var mrvTrackRect = UxSiteRect("site track")
+var mrvCards = data.mr_cards
+var mrvCard = undefined
+if (mrvCards != undefined) {
+	if (data.base_card_module != undefined) {
+		if (data.base_card_module >= 0) {
+			if (data.base_card_module < ArrayLength(mrvCards)) {
+				mrvCard = mrvCards[data.base_card_module]
+			}
+		}
+	}
+}
+if (IsStruct(mrvCard)) {
+	if (mrvCard.mrRect != undefined) {
+		mrvRect = mrvCard.mrRect
+	}
+	if (mrvCard.mrTrackRect != undefined) {
+		mrvTrackRect = mrvCard.mrTrackRect
+	}
+}
+
+if (UxSiteKit()) {
+	data.mr_body = 1
+	build UiBox {
+		ltrb = [0, 0, "100%", "100%"]
+
+		var rc = UxSiteRect("card built")
+		build UiBox {
+			ltrb = rc
+
+			// ZS_vanilla/ui/base_card.ui's card, drawing the mod's layout while it has one for this module
+			build UiRectangle {
+				ltrb = [0, 0, "100%", "100%"]
+				fillAlpha = 0
+				borderAlpha = 0
+				cardModule = data.base_card_module	// on the element: a file-level var isn't seen by the draw handler
+				cardPick = data.base_site_free
+				cardLayout = undefined
+				cardHeight = 0
+
+				// the mod sets data.mr_dead to 0 in every one of its steps: past 30 of these, the mod is gone
+				step = fn {
+					if (data.mr_dead != undefined) {
+						data.mr_dead = data.mr_dead + 1
+					}
+				}
+
+				draw = fn {
+					CallInherited()
+					data.mr_body = 1
+					data.mr_seen = cardModule
+					data.mr_seen_w = drawWidth
+					var lay = undefined
+					var drawnRev = -1
+					var cards = data.mr_cards
+					if (cards != undefined) {
+						if (data.mr_dead != undefined) {
+							if (data.mr_dead <= 30) {
+								if (cardModule != undefined) {
+									if (cardModule >= 0) {
+										if (cardModule < ArrayLength(cards)) {
+											var e = cards[cardModule]
+											if (IsStruct(e)) {
+												if (e.mrWidth == drawWidth) {
+													if (BaseBuildIsMaxLevel(cardModule)) {
+														lay = e.mrLayout
+														drawnRev = e.mrRev
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					if (!IsStruct(lay)) {
+						drawnRev = -1
+						if (cardLayout == undefined) {
+							cardLayout = BaseCardLayout(cardModule, drawWidth, cardPick)
+							cardHeight = cardLayout.height
+						}
+						lay = cardLayout
+					}
+					data.mr_drawn = drawnRev
+					BaseCardDraw(lay, drawLeft, drawTop)
+				}
+			}
+		}
+
+		// Upgrade for the next reinforcement: shown only while the mod offers one for this module
+		var rb = mrvRect
+		build UiButton {
+			kitSounds = true
+			identifier = "mr upgrade"
+			label = ""
+			ltrb = rb
+			visible = false
+			fillAlpha = 0
+			borderSize = 0
+			captureClick = "action"
+			mrModule = data.base_card_module
+			mrRev = -1
+			mrLabel = ""
+			mrCan = false
+			mrRectRev = -1
+			mrPressRev = -1
+			step = fn {
+				var show = false
+				var cards = data.mr_cards
+				if (cards != undefined) {
+					if (data.mr_dead != undefined) {
+						if (data.mr_dead <= 30) {
+							if (mrModule != undefined) {
+								if (mrModule >= 0) {
+									if (mrModule < ArrayLength(cards)) {
+										var e = cards[mrModule]
+										if (IsStruct(e)) {
+											// laid out at the width the card is drawn at: else the card is the game's
+											if (e.mrWidth == data.mr_seen_w) {
+												if (BaseBuildIsMaxLevel(mrModule)) {
+													show = true
+													mrRev = e.mrRev
+													mrLabel = e.mrLabel
+													mrCan = e.mrCan
+													// a new card (a label one digit longer, or the first one after the
+													// game's own upgrade rebuilt this body): the button takes its box, as
+													// the game's buttons take theirs in every step (ux_site_sync)
+													if (e.mrRev != mrRectRev) {
+														mrRectRev = e.mrRev
+														if (e.mrRect != undefined) {
+															ltrb = e.mrRect
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				visible = show
+			}
+			press = fn {
+				CallInherited()
+				mrPressRev = mrRev
+			}
+			click = fn {
+				CallInherited()
+				if (visible) {
+					if (mrRev == mrPressRev) {
+						data.mr_buy = mrRev
+					}
+				}
+			}
+			draw = fn {
+				UxMainButtonDraw(mrLabel, drawLeft, drawTop, drawRight, drawBottom, GetHover(), GetButton("action"), !mrCan)
+			}
+		}
+
+		// Track for the next reinforcement, left of Upgrade as the game's Track sits left of its Upgrade: shown with
+		// that button while the card has a box for it and the mod handed over the game's toggle draw. It is on while
+		// data.mr_tracked[module] is (the mod's, not the card's: turning it never changes a card's revision). A click
+		// writes data.mr_track; the mod turns it in its own step.
+		var rt = mrvTrackRect
+		build UiButton {
+			kitSounds = true
+			identifier = "mr track"
+			label = ""
+			ltrb = rt
+			visible = false
+			fillAlpha = 0
+			borderSize = 0
+			captureClick = "action"
+			mrModule = data.base_card_module
+			mrRev = -1
+			mrLabel = ""
+			mrOn = false
+			mrRectRev = -1
+			mrPressRev = -1
+			step = fn {
+				var show = false
+				var cards = data.mr_cards
+				if (cards != undefined) {
+					if (data.mr_dead != undefined) {
+						if (data.mr_dead <= 30) {
+							if (data.mr_track_draw != undefined) {
+								if (mrModule != undefined) {
+									if (mrModule >= 0) {
+										if (mrModule < ArrayLength(cards)) {
+											var e = cards[mrModule]
+											if (IsStruct(e)) {
+												// as Upgrade: only with the mod's card drawn at this width
+												if (e.mrWidth == data.mr_seen_w) {
+													if (BaseBuildIsMaxLevel(mrModule)) {
+														if (e.mrTrackRect != undefined) {
+															show = true
+															mrRev = e.mrRev
+															mrLabel = e.mrTrackLabel
+															if (e.mrRev != mrRectRev) {
+																mrRectRev = e.mrRev
+																ltrb = e.mrTrackRect
+															}
+															mrOn = false
+															var tr = data.mr_tracked
+															if (tr != undefined) {
+																if (mrModule < ArrayLength(tr)) {
+																	if (tr[mrModule] == true) {
+																		mrOn = true
+																	}
+																}
+															}
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				visible = show
+				// the pointer on Track: the mod's Enter turns Track then, as the game's Enter acts on its Track
+				// (this button is not in the screen's focus list, so the game's focus stays empty)
+				var hov = -1
+				if (show) {
+					if (GetHover()) {
+						hov = mrRev
+					}
+				}
+				data.mr_track_hover = hov
+			}
+			press = fn {
+				CallInherited()
+				mrPressRev = mrRev
+			}
+			click = fn {
+				CallInherited()
+				if (visible) {
+					if (mrRev == mrPressRev) {
+						data.mr_track = mrRev
+					}
+				}
+			}
+			// the game's toggle (ux_toggle_draw), placed as its own Track's: left + 8, the box's middle
+			draw = fn {
+				var td = data.mr_track_draw
+				if (td != undefined) {
+					td(drawLeft + 8, (drawTop + drawBottom) / 2, mrOn, mrLabel, GetHover())
+				}
+			}
+		}
+	}
+} else {
+	data.mr_body = 2
+	build UiBox {
+		ltrb = [0, 0, "100%", "100%"]
+		FileExecute("ZS_vanilla/ui/base_card.ui")
+	}
+}

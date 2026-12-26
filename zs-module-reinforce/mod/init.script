@@ -1,0 +1,2314 @@
+-- Module Reinforcement — ZERO Sievert 1.5.1, Mod API 5
+--
+-- Every base module can keep getting stronger after its last vanilla level: reinforce it to +1, +2,
+-- +3 ... with no top level. Each reinforcement gives 75% of the gain of the one before it and costs
+-- 1.5 times as much.
+--
+-- How it works (read from the game's code, VM/data.win 1.5.1):
+--  * A module's own level never goes past the vanilla maximum, so the build screen, furniture and
+--    saves stay vanilla. The reinforcement ("+N") is kept in this mod's save data (FileData).
+--  * Every Begin Step the game rebuilds all bonuses: obj_controller's Begin Step runs
+--    lista_skill_factor, which resets global sk_k[] and applies each installed module's bonus for
+--    its exact level. This mod then moves each bonus from its top vanilla value to the reinforced
+--    value, from two Begin Step hooks: obj_player's (after the controller in the hideout, where the
+--    controller is placed in the room) and a small mod object's, spawned once the controller exists
+--    and kept at the player (after the controller in raids too, where the player is made first; the
+--    raid cull switches off what is far from the controller, which follows the player).
+--    The readers (player stats, sleep, crates, bullets, scrapping, repairs) run later in the frame.
+--    A check in the same frame, in every room, confirms the values held.
+--  * Carry weight: sk_k[1] holds the reinforced value like the rest (the Jogger perk and the
+--    inventory screen read it), but every 30 frames the controller's own Begin Step turns the vanilla
+--    sk_k[1] into the player's carry limit (inventory_check_weight). So after writing, the mod sets
+--    the limit again the way inventory_check_weight does:
+--    max(inventory_calculate_max_weight(backpack_now) + the mods' carry_weight modifiers, 0).
+--  * Kitchen also scales the status effects (well fed etc.); the controller applies those right
+--    after lista_skill_factor, so this mod adds the same difference for the player's current states.
+--  * A reinforcement costs the module's top vanilla upgrade materials x 1.5 per level, read live from
+--    the game's recipe arrays, counted and paid the way crafting does it (crafting_material_count,
+--    inventory_and_stash_remove_item with equipped gear and quick slots left alone). What that call
+--    cannot reach though it was counted (another mod's storage cases) is asked for through
+--    crafting_remove_raw_materials, the call crafting and the build screen make. The level is granted
+--    only once everything is paid; otherwise what was taken goes back.
+--  * Storage has no bonus: each reinforcement adds a stash page, up to the game's 14.
+--  * Scavenger's daily crate is already full at its top level, so reinforcing it also raises the
+--    crate's rarity chances.
+--
+--  * Buying: on the build screen, a module at its top level shows its next reinforcement like a
+--    level (Now / Next level, the materials with have and need) and an Upgrade button. The screen's
+--    body file (ZS_vanilla/ui/base_site_built.ui) is pointed at this mod's ui/mr_site_built.ui, the
+--    way Quality of Life replaces screens; the card is laid out by the game's own card code. Without
+--    that (another game version, another mod owning the file), each slot gets an [F] row instead.
+--  * Track: a Track toggle beside that Upgrade button marks the next reinforcement's materials the
+--    way the game marks a tracked upgrade's (in loot, the bag and the stash, and in the item
+--    tooltip's "Needed N to craft:" lines), with the reinforcement's own amounts. It stays on through
+--    purchases, moving to the next reinforcement as the game's Track moves to the next level. Marks
+--    show only while the card offers the toggle, so they can always be turned off.
+--
+-- If anything is missing or behaves unexpectedly, the mod switches itself off and the game is
+-- vanilla: every module keeps its vanilla maximum. Removing the mod is safe for the same reason.
+-- Log: mod_logs/module_reinforcement.log
+
+ml_name = "Module Reinforcement"   -- must match meta.ini name (the game's mod registry key)
+ml_version = "v0.3.1"
+ml_id = "module_reinforcement"     -- must match meta.ini id
+
+-- Balance
+ml_rho = 0.75           -- each reinforcement gives 75% of the gain of the one before (total: 3 vanilla steps)
+ml_cost_growth = 1.5    -- +N costs the top vanilla upgrade's materials x 1.5^N
+ml_scav_rarity = 0.25   -- Scavenger crate rarity chances x (1 + 0.25 S): x1.19 at +1, at most x1.75
+
+-- The game's numbers this mod mirrors
+ml_page_cap = 14        -- stash pages: stash_try_store uses min(14, storage_slot_unlocked)
+ml_storage = 2
+ml_kitchen = 4
+ml_scavenger = 9
+ml_scav_chest = "base_scav"   -- the Scavenger's daily crate (obj_chest_scav)
+-- obj_controller Begin Step, right after lista_skill_factor: for status oo = 0, 1, 2 (rest, food,
+-- water) and state s = status_state_now[oo]: s == 0 adds status_f1[oo][0] * sk_k[72] to
+-- sk_k[target], s = 2..4 adds status_f1[oo][s] * sk_k[73]  (@520-2400)
+ml_status_targets = [6, 1, 7]
+ml_status_good = 72
+ml_status_bad = 73
+ml_carry_ix = 1         -- sk_k[1] carry weight: the controller also turns it into max_weight (see the top)
+ml_helper = "mr_after_controller"   -- the mod object whose Begin Step runs after the controller's
+
+-- Timing (frames)
+ml_refresh_frames = 15  -- re-read which modules are installed
+ml_prompt_frames = 30   -- re-check the [F] rows
+ml_arm_frames = 600     -- a "press again to confirm" stays ready for 10 s
+ml_prompt_radius = 30
+ml_slots = 128          -- size of the per-index bookkeeping (sk_k indices used are below 80)
+ml_order_limit = 10     -- this many frames in a row with the values gone: switch off
+ml_helper_max = 40      -- helpers spawned in one room at most (a new one when the old one was culled)
+
+-- @@TABLE-BEGIN (written by tools/gen_table.py from tests/data, the game's lista_skill_factor; do not edit)
+ml_table = [
+    undefined,
+    { top: 4, rows: [[43, true, 0, 10, 15, "grow"], [44, true, 1, 0.7, 0.6, "shrink"], [46, true, 0, 0.0013883333333333332, 0.0022216666666666665, "grow"], [47, true, 0, -0.000055, -0.00008333333333333333, "grow"]] },    -- 1 Medical
+    { top: -1, rows: [] },    -- 2 Storage: no bonus; each reinforcement adds a stash page
+    { top: 2, rows: [[54, false, 1, 1.5, 2, "grow"], [55, false, 1, 1.5, 2, "grow"], [48, false, 1, 1.5, 3, "grow"], [49, false, 1, 1.5, 3, "grow"], [50, false, 1, 0.6, 0, "flat"], [51, false, 1, 0.6, 0, "flat"]] },    -- 3 Bed
+    { top: 2, rows: [[56, false, 1, 0.85, 0.7, "shrink"], [57, false, 1, 0.85, 0.7, "shrink"], [71, false, 0, 1, 1, "flat"], [72, false, 1, 1.5, 2, "grow"], [73, false, 1, 0.75, 0.5, "shrink"]] },    -- 4 Kitchen
+    { top: 2, rows: [[68, true, 1, 1.15, 1.4, "grow"]] },    -- 5 Recycling
+    { top: 2, rows: [[60, true, 1, 0.8, 0.5, "shrink"], [0, true, 0, 10, 20, "grow"], [1, true, 0, 3, 6, "grow"]] },    -- 6 Gym
+    { top: 2, rows: [[61, true, 1, 1.1, 1.2, "grow"], [62, true, 1, 1.05, 1.1, "grow"]] },    -- 7 Shooting range
+    { top: 4, rows: [[63, false, 0, 3, 4, "grow"]] },    -- 8 Forge
+    { top: 2, rows: [[67, false, 0, 1, 2.5, "grow"]] },    -- 9 Scavenger
+    { top: 2, rows: [[64, false, 0, 1, 2, "grow"], [65, false, 0, 10, 25, "grow"]] },    -- 10 Garden
+    { top: 4, rows: [[66, false, 0, 2, 3, "grow"]] },    -- 11 Ammo
+    { top: 2, rows: [[69, false, 0, 1, 1, "flat"], [70, false, 1, 1, 0.75, "shrink"]] }    -- 12 Workshop
+]
+-- @@TABLE-END
+
+-- How each bonus is shown: [label, style, scale]. Styles: "x" a multiplier, "+" an amount,
+-- "kg", "min" per minute (the game's per-step value x 3600), "n" a count (value x scale).
+ml_show = {
+    s43: ["Max HP", "+", 1], s44: ["Bleed chance", "x", 1], s46: ["HP regen/min", "min", 3600],
+    s47: ["Radiation removed/min", "min", -3600],
+    s48: ["Sleep HP recovery", "x", 1], s49: ["Sleep radiation recovery", "x", 1],
+    s54: ["Sleep rest", "x", 1], s55: ["Sleep wound healing", "x", 1],
+    s56: ["Raid hunger drain", "x", 1], s57: ["Raid thirst drain", "x", 1],
+    s72: ["Good status effects", "x", 1], s73: ["Bad status effects", "x", 1],
+    s68: ["Scrap yield", "x", 1],
+    s60: ["Carry fatigue", "x", 1], s0: ["Stamina", "+", 1], s1: ["Carry weight", "kg", 1],
+    s61: ["Kill XP", "x", 1], s62: ["Weapon damage", "x", 1],
+    s63: ["Daily scrap rolls", "n", 10], s64: ["Daily harvest rolls", "n", 6],
+    s66: ["Daily ammo rolls", "n", 5], s67: ["Daily crate rolls", "n", 20],
+    s70: ["Repair cost", "x", 1]
+}
+ml_names = ["", "Medical", "Storage", "Bed", "Kitchen", "Recycling", "Gym", "Shooting range", "Forge",
+            "Scavenger", "Garden", "Ammo", "Workshop"]
+
+ml_needed_api = ["variable_global_get", "asset_get_index", "method", "is_method", "is_array", "is_real",
+                 "is_struct", "array_length", "array_set", "instance_number", "instance_find",
+                 "variable_instance_get", "variable_struct_get"]
+ml_needed_fns = ["base_get_occupied", "crafting_material_count", "inventory_and_stash_remove_item",
+                 "scr_increase_storage_slot"]
+
+ml_api = undefined
+ml_fn = {}
+ml_state = "off"       -- "on" once set up; "stopped" after a failure (until the mods are reloaded)
+ml_fail = ""
+ml_obj_base = -1
+ml_E = []              -- reinforcement per module (index = module id), this save
+ml_recipes = []        -- per module: [[item, qty], ...] once found
+ml_kits = []           -- per module: the top kit's item id (the recipe's craft_get), once found
+ml_recipe_state = []   -- per module: 0 not looked up in this room, 1 found, 2 not found
+ml_busy = false        -- set while the Begin Step code runs: still set next frame = it stopped with an error
+ml_busy_n = false
+ml_tick = 0
+ml_next_refresh = 0
+ml_next_prompts = 0
+ml_sets = []           -- [[sk_k index, value]] the game sets (sk_k[i] = v); idempotent
+ml_adds = []           -- [[sk_k index, amount]] the game adds to (sk_k[i] += d); guarded
+ml_kitchen_on = false
+ml_kitchen_d = [0, 0]  -- reinforced minus top value of sk_k[72] and sk_k[73]
+ml_status_ok = false
+ml_scav_E = 0          -- the installed Scavenger's reinforcement (0: none or not installed)
+ml_scav_base = undefined
+ml_scav_written = undefined
+ml_glast = []          -- per sk_k index: what this mod wrote last (undefined: nothing)
+ml_gbase = []          -- per sk_k index: the game's value before this mod's add
+ml_guarded = []
+ml_check_i = -1
+ml_check_v = 0
+ml_order_ok = 0        -- frames this room whose values held
+ml_order_bad = 0       -- frames in a row whose values were gone
+ml_order_logged = {}
+ml_carry_on = false    -- the carry limit needs setting again (this frame or once more after)
+ml_carry_ok = true     -- false: the game functions for the carry limit are missing; carry is left vanilla
+ml_player = undefined  -- the local player, from its Begin Step (for the helper's hook)
+ml_obj_ctrl = -1
+ml_helper_inst = undefined
+ml_helper_ok = true    -- false: spawning the helper gave no instance; the obj_player hook works alone
+ml_helper_spawns = 0
+ml_buy_off = false     -- a failed payment could not be given back in full: no more purchases until the
+                       -- next room or load (bonuses stay)
+ml_paid = []           -- what the last payment took: [[item, qty], ...]
+ml_shown = {}          -- [F] row id -> { slot, m, x, y, label }
+ml_armed = ""          -- the row armed by a first press, for module ml_armed_m at level ml_armed_next
+ml_armed_m = -1
+ml_armed_next = -1
+ml_armed_until = 0
+ml_owner = undefined   -- this mod's entry in the game's mod registry (its folder: file_path)
+
+-- Track (see "Track" below)
+ml_track_on = []       -- per module: its next reinforcement is tracked (FileData track_<m>, this save)
+ml_track_list = []     -- what is marked now: [[material, need, kit], ...]
+ml_track_sig = ""      -- ml_track_list as text: a change means take the old entries out first
+ml_track_made = []     -- the entry structs this mod put in the game's tracking dict
+ml_track_dict = undefined   -- the game's tracking dict they are in (undefined: in none)
+ml_track_dirty = true  -- work out ml_track_list again at the next Begin Step
+ml_track_next = 0
+ml_track_busy = false  -- still set at the next Begin Step = the track code stopped with an error
+ml_track_load = false  -- this save's Track flags are still to be read (ml_track_read)
+ml_track_ok = true     -- false: tracking is off for this session (bonuses and purchases stay)
+ml_track_type = "tracking type craft"   -- class_tracking_item_craft's track_type
+
+-- The build screen (see "The build screen" below)
+ml_ui_key = "ZS_vanilla/ui/base_site_built.ui"   -- base_site.ui's body for a built slot
+ml_ui_file = "/ui/mr_site_built.ui"
+ml_ui_md5 = "115c46329a91a70ae6e3a7eea02a3ba8"   -- that file in 1.5.1: another version, and the screen stays vanilla
+ml_ui_card_key = "ZS_vanilla/ui/base_card.ui"     -- the card, which ui/mr_site_built.ui draws as this one does
+ml_ui_card_md5 = "1595bd10f1547f4806be69d4eafa35e0"
+ml_ui_layer = "base site layer"                    -- base_site_open's layer
+ml_ui_api = ["file_exists", "md5_file", "string_lower", "is_string"]
+ml_ui_fns = ["__uiGlobal", "__uiFileEnsure", "uiLayerGetRoot", "ux_layer_live", "base_card_layout",
+             "base_card_wrap_lines", "base_card_rows_height", "ux_mat_rects", "pda_wrap", "ux_cb_tr",
+             "ux_base_level_short", "base_card_next_title", "ux_site_rect", "language_get_string"]
+ml_ui_enter_fns = ["ux_scr_key", "ux_ui_sound", "menu_text_width", "menu_keycap_width"]
+ml_ui_track_fns = ["ux_toggle_draw", "ux_toggle_width"]   -- the Track toggle, as the game draws and sizes its own
+ml_ui_track_ok = false -- both found: the card offers Track
+ml_ui_frames = 30      -- the card on screen is laid out again this often (have counts; the screen is
+                       -- modal, so they change only by a purchase, which lays it out at once)
+ml_ui_dead = 1000      -- data.mr_dead when this mod is not writing it (the .ui shows vanilla past 30)
+ml_ui_on = false       -- the build screen's body is this mod's file
+ml_ui_entry = undefined
+ml_ui_mine = ""
+ml_ui_vanilla = ""
+ml_ui_data = undefined -- the UI's data struct: `data` in the .ui files
+ml_ui_why = ""
+ml_ui_cards = []       -- per module: undefined or the published card
+ml_ui_all = false      -- lay out every card at the next Begin Step
+ml_ui_next = 0
+ml_ui_was_open = false
+ml_ui_nobody = 0       -- steps the screen has been open on a built slot without this mod's file running
+ml_ui_busy = false
+ml_ui_enter_ok = false
+ml_ui_enter_rev = -1   -- Enter came at the last Begin Step on this card revision: decided at this one
+ml_ui_enter_was = false  -- and the pointer was on that card's Track then (in the frame before Enter's)
+ml_ui_enter_block = -1   -- the step (ml_tick) Track went off in: Enter then does nothing
+
+ml_fill = func(_arr, _n, _v) {
+    while ArrayLength(_arr) < _n { ArrayPush(_arr, _v) }
+    return _arr
+}
+ml_fill(ml_E, 13, 0)
+ml_fill(ml_recipes, 13, undefined)
+ml_fill(ml_kits, 13, undefined)
+ml_fill(ml_recipe_state, 13, 0)
+ml_fill(ml_track_on, 13, false)
+ml_fill(ml_glast, ml_slots, undefined)
+ml_fill(ml_ui_cards, 13, undefined)
+ml_fill(ml_gbase, ml_slots, 0)
+
+ml_log = func(_text) {
+    ModLog(ml_version + " | " + _text)
+    ShowDebugMessage("[Module Reinforcement] " + _text)
+}
+
+-- Switch off for this session: the game rebuilds every bonus next frame, so play is vanilla.
+ml_stop = func(_why) {
+    if ml_state != "stopped" {
+        ml_state = "stopped"
+        ml_fail = _why
+        ml_log("switched off: " + _why)
+        ml_clear_prompts()
+        ml_scav_restore()
+        ml_ui_restore()
+        ml_track_clear()
+    }
+    return false
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The GML interface (as the Quality of Life mod reaches it)
+-- ---------------------------------------------------------------------------------------------
+
+ml_api_usable = func(_api) {
+    let _ok = IsStruct(_api)
+    let _i = 0
+    while _ok and (_i < ArrayLength(ml_needed_api)) {
+        if StructGet(_api, ml_needed_api[_i]) == undefined { _ok = false }
+        _i += 1
+    }
+    return _ok
+}
+
+ml_is_owner = func(_entry) {
+    let _ok = false
+    if IsStruct(_entry) {
+        let _events = StructGet(_entry, "event_functions")
+        if IsStruct(_events) {
+            _ok = (StructGet(_events, "enter_hub") == ml_on_enter_hub)
+        }
+    }
+    return _ok
+}
+
+-- This mod's entry in the game's mod registry (global.Mods_Data): the entry under its name when
+-- enabled, else the enabled entry holding its enter_hub function.
+ml_find_owner = func(_registry) {
+    let _owner = undefined
+    if IsStruct(_registry) {
+        let _named = StructGet(_registry, ml_name)
+        if IsStruct(_named) {
+            if StructGet(_named, "enabled") == true { _owner = _named }
+        }
+        if _owner == undefined {
+            let _names = StructGetNames(_registry)
+            let _i = 0
+            while (_i < ArrayLength(_names)) and (_owner == undefined) {
+                let _candidate = StructGet(_registry, _names[_i])
+                if ml_is_owner(_candidate) {
+                    if StructGet(_candidate, "enabled") != false { _owner = _candidate }
+                }
+                _i += 1
+            }
+        }
+    }
+    return _owner
+}
+
+ml_get_api = func() {
+    if ml_api != undefined { return ml_api }
+    if !StructExists(-(5), "Mods_Data") {
+        ml_stop("the game's mod registry was not found")
+        return undefined
+    }
+    if !StructExists(-(5), "__katspeak_get_gml_interface") {
+        ml_stop("the game's GML interface was not found")
+        return undefined
+    }
+    -- ScriptGet reads the current context's scripts: point it at the globals for a moment. The
+    -- stand-in keeps this mod's id and name, which ModLog reads. The game puts the context back when
+    -- this callback returns.
+    StructSet(-(5), "__Mods_Context_Current", { scripts: -(5), mod_id: ml_id, mod_name: ml_name })
+    let _registry = ScriptGet("Mods_Data")
+    let _factory = ScriptGet("__katspeak_get_gml_interface")
+    let _shared = undefined
+    if StructExists(-(5), "gml") { _shared = ScriptGet("gml") }
+    let _owner = ml_find_owner(_registry)
+    if _owner == undefined {
+        ml_stop("this mod's entry in the mod registry was not found")
+        return undefined
+    }
+    StructSet(-(5), "__Mods_Context_Current", _owner)
+    ml_owner = _owner
+    let _api = undefined
+    if ml_api_usable(_shared) {
+        _api = _shared
+    } else {
+        -- the factory reads two globals that this build may not define (Quality of Life does the same)
+        let _had3 = StructExists(-(5), "is_vec3")
+        let _had4 = StructExists(-(5), "is_vec4")
+        if !_had3 { StructSet(-(5), "is_vec3", 0) }
+        if !_had4 { StructSet(-(5), "is_vec4", 0) }
+        if _factory != undefined { _api = _factory() }
+        if !_had3 { StructRemove(-(5), "is_vec3") }
+        if !_had4 { StructRemove(-(5), "is_vec4") }
+    }
+    if !ml_api_usable(_api) {
+        ml_stop("the GML interface lacks a function this mod needs")
+        return undefined
+    }
+    ml_api = _api
+    return ml_api
+}
+
+-- A game function by name: functions are kept as globals; else through the asset index.
+ml_lookup_fn = func(_name) {
+    let _f = ml_api.variable_global_get(_name)
+    if !ml_api.is_method(_f) {
+        _f = undefined
+        let _idx = ml_api.asset_get_index(_name)
+        if _idx < 0 { _idx = ml_api.asset_get_index("gml_Script_" + _name) }
+        if _idx >= 0 { _f = ml_api.method(-(5), _idx) }
+    }
+    return _f
+}
+
+ml_is_array = func(_v) { return ml_api.is_array(_v) }
+
+-- The game's functions, each called through a local (as the build screen calls them, with no self).
+ml_occupied = func(_slot) {
+    let _f = StructGet(ml_fn, "base_get_occupied")
+    return _f(_slot) == true
+}
+ml_count = func(_id) {
+    let _f = StructGet(ml_fn, "crafting_material_count")
+    return _f(_id)
+}
+-- true when the game says the whole quantity came out (@2400-2420)
+ml_take = func(_id, _qty) {
+    let _f = StructGet(ml_fn, "inventory_and_stash_remove_item")
+    return _f(_id, _qty, true) == true   -- true: leave equipped gear and quick slots alone, as crafting does
+}
+-- The game's own way to pay a recipe (crafting_remove_raw_materials, which calls the function above for
+-- each material): mods that let crafting use their storage cases may do it there. It answers nothing:
+-- count again. Only the two arrays are read by the game; item is the recipe's result, as in its recipes.
+ml_take_recipe = func(_kit, _id, _qty) {
+    let _f = StructGet(ml_fn, "crafting_remove_raw_materials")
+    if _f == undefined { return }
+    _f({ item: _kit, crafting_items_array: [_id], crafting_item_quantity_array: [_qty] })
+}
+ml_add_page = func() {
+    let _f = StructGet(ml_fn, "scr_increase_storage_slot")
+    _f(1)
+}
+ml_component_name = func(_m) {
+    let _f = StructGet(ml_fn, "base_component_to_name")
+    return _f(_m)
+}
+
+-- Everything the mod reads, checked once. Returns false (and stops) when something is missing.
+ml_resolve = func() {
+    let _i = 0
+    while _i < ArrayLength(ml_needed_fns) {
+        let _f = ml_lookup_fn(ml_needed_fns[_i])
+        if _f == undefined { return ml_stop("game function not found: " + ml_needed_fns[_i]) }
+        StructSet(ml_fn, ml_needed_fns[_i], _f)
+        _i += 1
+    }
+    -- optional: the module's display name and the game's toast
+    StructSet(ml_fn, "base_module_get_name", ml_lookup_fn("base_module_get_name"))
+    StructSet(ml_fn, "base_component_to_name", ml_lookup_fn("base_component_to_name"))
+    StructSet(ml_fn, "scr_draw_text_with_box", ml_lookup_fn("scr_draw_text_with_box"))
+    -- optional: paying from another mod's storage cases, and giving back after a failed payment
+    StructSet(ml_fn, "crafting_remove_raw_materials", ml_lookup_fn("crafting_remove_raw_materials"))
+    StructSet(ml_fn, "inventory_add_item", ml_lookup_fn("inventory_add_item"))
+    StructSet(ml_fn, "inventory_and_stash_get_total_of_item", ml_lookup_fn("inventory_and_stash_get_total_of_item"))
+    if StructGet(ml_fn, "base_component_to_name") == undefined { return ml_stop("game function not found: base_component_to_name") }
+    ml_obj_base = ml_api.asset_get_index("obj_base_parent")
+    if ml_obj_base < 0 { return ml_stop("game object not found: obj_base_parent") }
+    let _names = ["sk_k", "sl_base_id", "base_lvl", "base_lvl_max", "craft_type", "craft_get", "craft_req", "craft_req_n"]
+    _i = 0
+    while _i < ArrayLength(_names) {
+        if !ml_is_array(ml_api.variable_global_get(_names[_i])) { return ml_stop("game array not found: " + _names[_i]) }
+        _i += 1
+    }
+    if !ml_api.is_struct(ml_api.variable_global_get("item_data")) { return ml_stop("game item data not found") }
+    -- every sk_k index the table uses must exist and fit the bookkeeping
+    let _sk_n = ml_api.array_length(ml_api.variable_global_get("sk_k"))
+    let _m = 1
+    while _m < ArrayLength(ml_table) {
+        let _rows = ml_table[_m].rows
+        let _r = 0
+        while _r < ArrayLength(_rows) {
+            let _ix = _rows[_r][0]
+            if _ix >= _sk_n { return ml_stop("the game's bonus list is shorter than expected (index " + String(_ix) + ")") }
+            if _ix >= ml_slots { return ml_stop("bonus index too large: " + String(_ix)) }
+            _r += 1
+        }
+        _m += 1
+    }
+    StructSet(ml_fn, "inventory_calculate_max_weight", ml_lookup_fn("inventory_calculate_max_weight"))
+    StructSet(ml_fn, "mods_api5_player_mod_sum", ml_lookup_fn("mods_api5_player_mod_sum"))
+    if StructGet(ml_fn, "inventory_calculate_max_weight") == undefined { ml_carry_ok = false }
+    if StructGet(ml_fn, "mods_api5_player_mod_sum") == undefined { ml_carry_ok = false }
+    if StructGet(ml_api, "instance_exists") == undefined { ml_carry_ok = false }
+    if StructGet(ml_api, "variable_instance_set") == undefined { ml_carry_ok = false }
+    if !ml_carry_ok { ml_log("the carry-limit functions were not found: Gym and Kitchen leave carry weight vanilla") }
+    ml_obj_ctrl = ml_api.asset_get_index("obj_controller")
+    -- the helper needs two more interface functions; without them the obj_player hook works alone
+    if StructGet(ml_api, "instance_exists") == undefined { ml_helper_ok = false }
+    if StructGet(ml_api, "variable_instance_set") == undefined { ml_helper_ok = false }
+    ml_status_ok = ml_check_status()
+    if !ml_status_ok { ml_log("the status-effect arrays look different: Kitchen reinforcements will not scale status effects") }
+    return true
+}
+
+-- status_state_now[0..2] and status_f1[0..2][0..4], as the controller uses them
+ml_check_status = func() {
+    let _st = ml_api.variable_global_get("status_state_now")
+    let _f = ml_api.variable_global_get("status_f1")
+    if !ml_is_array(_st) { return false }
+    if !ml_is_array(_f) { return false }
+    if ml_api.array_length(_st) < 3 { return false }
+    if ml_api.array_length(_f) < 3 { return false }
+    let _oo = 0
+    while _oo < 3 {
+        if !ml_is_array(_f[_oo]) { return false }
+        if ml_api.array_length(_f[_oo]) < 5 { return false }
+        _oo += 1
+    }
+    return true
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Levels and values
+-- ---------------------------------------------------------------------------------------------
+
+ml_load_levels = func() {
+    ml_track_dirty = true
+    let _m = 1
+    while _m <= 12 {
+        ml_track_on[_m] = false        -- all off before any read: nothing tracked is left from the save before
+        _m += 1
+    }
+    _m = 1
+    while _m <= 12 {
+        let _v = FileDataRead("plus_" + String(_m), 0)
+        let _ok = false
+        if IsNumber(_v) { if _v >= 0 { if _v == Floor(_v) { _ok = true } } }
+        if _ok { ml_E[_m] = _v } else { ml_E[_m] = 0 }
+        _m += 1
+    }
+    -- the Track flags are read in Track's own step (ml_track_read): an error there switches off Track
+    -- only, and cannot stop the room's setup
+    ml_track_load = true
+    if ml_ui_data != undefined { ml_ui_send_tracked() }
+}
+
+-- This save's Track flags (FileData track_<m>: 1 on), read in Track's step after the room's setup.
+ml_track_read = func() {
+    let _m = 1
+    while _m <= 12 {
+        let _t = FileDataRead("track_" + String(_m), 0)
+        if IsNumber(_t) { if _t == 1 { ml_track_on[_m] = true } }
+        _m += 1
+    }
+    ml_track_dirty = true
+    if ml_ui_data != undefined { ml_ui_send_tracked() }
+}
+
+-- Sum of the first E gains, each 75% of the one before: rho + rho^2 + ... + rho^E (at most 3).
+ml_S = func(_E) {
+    return ml_rho * (1 - Power(ml_rho, _E)) / (1 - ml_rho)
+}
+
+-- A bonus at reinforcement E (row: [index, adds, default, previous, top, kind]).
+ml_value = func(_row, _E) {
+    let _prev = _row[3]
+    let _top = _row[4]
+    if _E <= 0 { return _top }
+    if _row[5] == "grow" { return _top + (_top - _prev) * ml_S(_E) }
+    if _row[5] == "shrink" { return _top * Power(_top / _prev, ml_S(_E)) }
+    return _top
+}
+
+-- The vanilla top level of module m, or -1 when this mod has nothing for it. The module counts only
+-- at exactly that level, as the game's equality tests do.
+ml_top = func(_m) {
+    if !IsNumber(_m) { return -1 }
+    if _m < 1 { return -1 }
+    if _m > 12 { return -1 }
+    if _m != Floor(_m) { return -1 }
+    let _max = ml_api.variable_global_get("base_lvl_max")
+    if ml_api.array_length(_max) <= _m { return -1 }
+    let _top = _max[_m]
+    let _want = ml_table[_m].top
+    if _want >= 0 { if _top != _want { return -1 } }   -- the game changed: leave this module alone
+    let _lvl = ml_api.variable_global_get("base_lvl")
+    if ml_api.array_length(_lvl) <= _m { return -1 }
+    if _lvl[_m] != _top { return -1 }
+    return _top
+}
+
+-- Which reinforced modules are installed now, and what they write.
+ml_refresh_active = func() {
+    ml_next_refresh = ml_tick + ml_refresh_frames
+    let _sets = []
+    let _adds = []
+    let _kitchen = false
+    let _scav = 0
+    let _bid = ml_api.variable_global_get("sl_base_id")
+    let _n = ml_api.array_length(_bid)
+    let _i = 0
+    while _i < _n {
+        let _m = _bid[_i]
+        if ml_top(_m) >= 0 {
+            if ml_E[_m] > 0 {
+                if ml_occupied(_i) {
+                    let _E = ml_E[_m]
+                    let _rows = ml_table[_m].rows
+                    let _r = 0
+                    while _r < ArrayLength(_rows) {
+                        let _row = _rows[_r]
+                        let _v = ml_value(_row, _E)
+                        if _row[1] {
+                            if _v != _row[4] { ml_add_to(_adds, _row[0], _v - _row[4]) }
+                        } else {
+                            if _row[5] != "flat" { ArrayPush(_sets, [_row[0], _v]) }
+                        }
+                        if _m == ml_kitchen {
+                            if _row[0] == ml_status_good { ml_kitchen_d[0] = _v - _row[4] }
+                            if _row[0] == ml_status_bad { ml_kitchen_d[1] = _v - _row[4] }
+                        }
+                        _r += 1
+                    }
+                    if _m == ml_kitchen { _kitchen = ml_status_ok }
+                    if _m == ml_scavenger { _scav = _E }
+                }
+            }
+        }
+        _i += 1
+    }
+    ml_sets = _sets
+    ml_adds = _adds
+    ml_kitchen_on = _kitchen
+    if _scav != ml_scav_E {
+        ml_scav_E = _scav
+        ml_scav_apply()
+    }
+}
+
+ml_add_to = func(_list, _ix, _amount) {
+    let _k = 0
+    let _found = false
+    while _k < ArrayLength(_list) {
+        if _list[_k][0] == _ix {
+            _list[_k][1] = _list[_k][1] + _amount
+            _found = true
+        }
+        _k += 1
+    }
+    if !_found { ArrayPush(_list, [_ix, _amount]) }
+}
+
+-- The adds for this frame: the modules' own, plus Kitchen's share of the current status effects.
+ml_frame_adds = func() {
+    if !ml_kitchen_on { return ml_adds }
+    let _out = []
+    let _k = 0
+    while _k < ArrayLength(ml_adds) {
+        ArrayPush(_out, [ml_adds[_k][0], ml_adds[_k][1]])
+        _k += 1
+    }
+    let _st = ml_api.variable_global_get("status_state_now")
+    let _f = ml_api.variable_global_get("status_f1")
+    let _oo = 0
+    while _oo < 3 {
+        let _s = _st[_oo]
+        if _s == 0 { ml_add_to(_out, ml_status_targets[_oo], _f[_oo][0] * ml_kitchen_d[0]) }
+        if _s >= 2 {
+            if _s <= 4 { ml_add_to(_out, ml_status_targets[_oo], _f[_oo][_s] * ml_kitchen_d[1]) }
+        }
+        _oo += 1
+    }
+    return _out
+}
+
+-- Writes this frame's values into sk_k. A set is written as is. An add is made on top of the game's
+-- value, once: when sk_k[i] still holds what this mod wrote last (the game did not rebuild it since),
+-- the add is made on the value the game had then, so it never piles up.
+ml_apply = func() {
+    let _sk = ml_api.variable_global_get("sk_k")
+    let _k = 0
+    while _k < ArrayLength(ml_sets) {
+        let _i = ml_sets[_k][0]
+        let _v = ml_sets[_k][1]
+        if _sk[_i] != _v { ml_api.array_set(_sk, _i, _v) }
+        ml_check_i = _i
+        ml_check_v = _v
+        _k += 1
+    }
+    let _adds = ml_frame_adds()
+    let _now = []
+    let _carry = false
+    _k = 0
+    while _k < ArrayLength(_adds) {
+        let _i = _adds[_k][0]
+        let _use = true
+        if _i == ml_carry_ix {
+            if ml_carry_ok { _carry = true } else { _use = false }
+        }
+        if _use {
+            ml_add_one(_sk, _i, _adds[_k][1])
+            ArrayPush(_now, _i)
+        }
+        _k += 1
+    }
+    _k = 0
+    while _k < ArrayLength(ml_guarded) {
+        if !ArrayContains(_now, ml_guarded[_k]) { ml_glast[ml_guarded[_k]] = undefined }
+        _k += 1
+    }
+    ml_guarded = _now
+    -- the carry limit: while sk_k[1] is reinforced, and once more after (back to vanilla)
+    if _carry or ml_carry_on { ml_fix_carry_limit() }
+    ml_carry_on = _carry
+}
+
+-- sk_k[i] = the game's value + d, once (see ml_apply)
+ml_add_one = func(_sk, _i, _d) {
+    let _cur = _sk[_i]
+    let _base = _cur
+    if ml_glast[_i] != undefined {
+        if _cur == ml_glast[_i] { _base = ml_gbase[_i] }
+    }
+    let _new = _base + _d
+    if _new != _cur { ml_api.array_set(_sk, _i, _new) }
+    ml_glast[_i] = _new
+    ml_gbase[_i] = _base
+    if _d != 0 {
+        ml_check_i = _i
+        ml_check_v = _new
+    }
+}
+
+-- The player's carry limit from the current sk_k[1], as inventory_check_weight sets it (@872-944).
+ml_fix_carry_limit = func() {
+    if ml_player == undefined { return }
+    if !ml_api.instance_exists(ml_player) { return }
+    let _calc = StructGet(ml_fn, "inventory_calculate_max_weight")
+    let _mods = StructGet(ml_fn, "mods_api5_player_mod_sum")
+    let _limit = Max(_calc(ml_api.variable_instance_get(ml_player, "backpack_now")) + _mods("carry_weight"), 0)
+    if ml_api.variable_instance_get(ml_player, "max_weight") != _limit {
+        ml_api.variable_instance_set(ml_player, "max_weight", _limit)
+    }
+}
+
+ml_has_work = func() {
+    let _work = ArrayLength(ml_sets) + ArrayLength(ml_adds) + ArrayLength(ml_guarded)
+    if ml_kitchen_on { _work += 1 }
+    if ml_carry_on { _work += 1 }
+    return _work > 0
+}
+
+-- obj_player Begin Step: in the hideout after obj_controller's Begin Step has rebuilt the bonuses.
+ml_on_step_begin = func(_player) {
+    if ml_state == "off" { ml_setup() }   -- after a mod refresh, which fires no room event
+    if ml_state != "on" { return }
+    if ml_busy {
+        ml_stop("the bonus code stopped with an error")
+        return
+    }
+    ml_busy = true
+    ml_player = _player
+    ml_tick += 1
+    if ml_tick >= ml_next_refresh { ml_refresh_active() }
+    if ml_has_work() {
+        ml_apply()
+        ml_keep_helper(_player)
+    }
+    ml_busy = false
+    ml_track_check()
+    if ml_ui_on { ml_ui_step() }
+    ml_track_step()
+}
+
+-- The helper's Begin Step: after obj_controller's in every room. Writes the same values again (a set
+-- is the same value; an add is made on the game's value once), so it does no harm when the
+-- obj_player hook already ran after the controller.
+ml_on_helper_begin = func() {
+    if ml_state != "on" { return }
+    if ml_busy { return }               -- the obj_player hook reports it next frame
+    ml_busy = true
+    if ml_has_work() { ml_apply() }
+    ml_busy = false
+}
+
+-- One helper in the room, at the player (the raid cull switches off what is far from the player).
+ml_keep_helper = func(_player) {
+    if !ml_helper_ok { return }
+    if ml_obj_ctrl >= 0 {
+        if !ml_api.instance_exists(ml_obj_ctrl) { return }   -- raids make the player first
+    }
+    let _x = ml_api.variable_instance_get(_player, "x")
+    let _y = ml_api.variable_instance_get(_player, "y")
+    let _alive = false
+    if ml_helper_inst != undefined { _alive = ml_api.instance_exists(ml_helper_inst) }
+    if _alive {
+        ml_api.variable_instance_set(ml_helper_inst, "x", _x)
+        ml_api.variable_instance_set(ml_helper_inst, "y", _y)
+    } else {
+        if ml_helper_spawns < ml_helper_max {
+            ml_helper_spawns += 1
+            ml_helper_inst = ObjectSpawn(ml_helper, _x, _y)
+            if ml_helper_inst == undefined {
+                ml_helper_ok = false
+                ml_log("the helper object could not be placed: only the obj_player hook writes the bonuses")
+            } else {
+                ml_api.variable_instance_set(ml_helper_inst, "visible", false)   -- no draw events
+            }
+        }
+    }
+}
+
+-- obj_player Step: the values written in Begin Step must still be there.
+ml_on_step_normal = func() {
+    if ml_state != "on" { return }
+    if ml_busy_n {
+        ml_stop("the prompt code stopped with an error")
+        return
+    }
+    ml_busy_n = true
+    if ml_check_i >= 0 {
+        let _sk = ml_api.variable_global_get("sk_k")
+        if _sk[ml_check_i] == ml_check_v {
+            ml_order_ok += 1
+            ml_order_bad = 0
+            let _where = "raid"
+            if GameIsInHub() { _where = "hideout" }
+            if !StructExists(ml_order_logged, _where) {
+                StructSet(ml_order_logged, _where, true)
+                ml_log("check: the reinforced bonuses hold through the frame (" + _where + ")")
+            }
+        } else {
+            ml_order_bad += 1
+            if ml_order_bad >= ml_order_limit { ml_stop("the values this mod writes are gone before the game reads them (frame order, or the write did not reach the game's array)") }
+        }
+        ml_check_i = -1
+    }
+    if ml_state == "on" {
+        if GameIsInHub() {
+            if ml_tick >= ml_next_prompts { ml_prompts() }
+        }
+    }
+    ml_busy_n = false
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Scavenger: rarity chances of its daily crate
+-- ---------------------------------------------------------------------------------------------
+
+ml_scav_now = func() {
+    let _cd = ml_api.variable_global_get("chest_data")
+    if !ml_api.is_struct(_cd) { return undefined }
+    let _c = ml_api.variable_struct_get(_cd, ml_scav_chest)
+    if !ml_api.is_struct(_c) { return undefined }
+    let _keys = ["chance_uncommon", "chance_rare", "chance_legendary", "chance_epic"]
+    let _out = []
+    let _i = 0
+    while _i < 4 {
+        let _v = ml_api.variable_struct_get(_c, _keys[_i])
+        if !IsNumber(_v) { return undefined }
+        ArrayPush(_out, _v)
+        _i += 1
+    }
+    return _out
+}
+
+ml_same4 = func(_a, _b) {
+    if _a == undefined { return false }
+    if _b == undefined { return false }
+    let _same = true
+    let _i = 0
+    while _i < 4 {
+        if _a[_i] != _b[_i] { _same = false }
+        _i += 1
+    }
+    return _same
+}
+
+-- Sets the crate's chances for the installed Scavenger's reinforcement (vanilla when there is none).
+-- The vanilla chances are read from the game; when the game reloads its data they are read again.
+ml_scav_apply = func() {
+    if ml_api == undefined { return }
+    let _now = ml_scav_now()
+    if _now == undefined { return }
+    if !ml_same4(_now, ml_scav_written) { ml_scav_base = _now }
+    let _f = 1
+    if ml_state == "on" {
+        if ml_scav_E > 0 { _f = 1 + ml_scav_rarity * ml_S(ml_scav_E) }
+    }
+    let _t = []
+    let _i = 0
+    while _i < 4 {
+        ArrayPush(_t, Min(100, ml_scav_base[_i] * _f))
+        _i += 1
+    }
+    if !ml_same4(_now, _t) { ChestSetItemDropChance(ml_scav_chest, _t[0], _t[1], _t[2], _t[3]) }
+    ml_scav_written = _t
+}
+
+ml_scav_restore = func() {
+    if ml_api == undefined { return }
+    if ml_scav_base == undefined { return }
+    let _now = ml_scav_now()
+    if _now == undefined { return }
+    if ml_same4(_now, ml_scav_written) {
+        if !ml_same4(_now, ml_scav_base) {
+            ChestSetItemDropChance(ml_scav_chest, ml_scav_base[0], ml_scav_base[1], ml_scav_base[2], ml_scav_base[3])
+        }
+    }
+    ml_scav_written = undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Costs: the module's top vanilla upgrade, from the game's recipe arrays
+-- ---------------------------------------------------------------------------------------------
+
+-- [[item, qty], ...] of the kit recipe for (module m, level top), or undefined.
+ml_recipe = func(_m) {
+    if ml_recipe_state[_m] == 1 { return ml_recipes[_m] }
+    if ml_recipe_state[_m] == 2 { return undefined }
+    ml_recipe_state[_m] = 2
+    let _max = ml_api.variable_global_get("base_lvl_max")
+    let _top = _max[_m]
+    let _name = ml_component_name(_m)
+    let _items = ml_api.variable_global_get("item_data")
+    let _type = ml_api.variable_global_get("craft_type")
+    let _get = ml_api.variable_global_get("craft_get")
+    let _req = ml_api.variable_global_get("craft_req")
+    let _req_n = ml_api.variable_global_get("craft_req_n")
+    let _n = Min(ml_api.array_length(_get), ml_api.array_length(_type))
+    let _r = 0
+    while _r < _n {
+        let _t = _type[_r]
+        let _hit = false
+        if IsNumber(_t) {
+            if _t >= 6 {
+                if _t <= 8 { _hit = ml_is_kit(_items, _get[_r], _name, _top - 1) }
+            }
+        }
+        if _hit {
+            if ml_recipe_state[_m] == 2 {
+                let _found = ml_read_req(_items, _req, _req_n, _r)
+                if ArrayLength(_found) > 0 {
+                    ml_recipes[_m] = _found
+                    ml_kits[_m] = _get[_r]
+                    ml_recipe_state[_m] = 1
+                }
+            }
+        }
+        _r += 1
+    }
+    if ml_recipe_state[_m] == 2 {
+        ml_log("no top upgrade recipe found for " + ml_module_name(_m) + ": it cannot be reinforced")
+        return undefined
+    }
+    return ml_recipes[_m]
+}
+
+ml_is_kit = func(_items, _kit, _name, _lvl_req) {
+    if !IsString(_kit) { return false }
+    let _d = ml_api.variable_struct_get(_items, _kit)
+    if !ml_api.is_struct(_d) { return false }
+    let _basic = ml_api.variable_struct_get(_d, "basic")
+    let _up = ml_api.variable_struct_get(_d, "base_upgrade")
+    if !ml_api.is_struct(_basic) { return false }
+    if !ml_api.is_struct(_up) { return false }
+    if ml_api.variable_struct_get(_basic, "category") != "upgrade_base_kit" { return false }
+    if ml_api.variable_struct_get(_up, "id") != _name { return false }
+    return ml_api.variable_struct_get(_up, "lvl_req") == _lvl_req
+}
+
+-- the recipe's materials: [[item, qty], ...] (empty when it has none this mod can read)
+ml_read_req = func(_items, _req, _req_n, _r) {
+    let _out = []
+    if ml_api.array_length(_req) <= _r { return _out }
+    if ml_api.array_length(_req_n) <= _r { return _out }
+    let _ids = _req[_r]
+    let _qty = _req_n[_r]
+    if !ml_is_array(_ids) { return _out }
+    if !ml_is_array(_qty) { return _out }
+    let _n = Min(ml_api.array_length(_ids), ml_api.array_length(_qty))
+    let _j = 0
+    while _j < _n {
+        let _id = _ids[_j]
+        let _q = _qty[_j]
+        if IsString(_id) {
+            if IsNumber(_q) {
+                if _q > 0 {
+                    if ml_api.is_struct(ml_api.variable_struct_get(_items, _id)) { ArrayPush(_out, [_id, _q]) }
+                }
+            }
+        }
+        _j += 1
+    }
+    return _out
+}
+
+ml_cost = func(_m, _next) {
+    let _base = ml_recipe(_m)
+    let _out = []
+    let _mul = Power(ml_cost_growth, _next)
+    let _k = 0
+    while _k < ArrayLength(_base) {
+        ArrayPush(_out, [_base[_k][0], Ceil(_base[_k][1] * _mul)])
+        _k += 1
+    }
+    return _out
+}
+
+-- "" when the bag and stash hold everything, else what is short ("Drill 1/2, ...")
+ml_missing = func(_cost) {
+    let _text = ""
+    let _k = 0
+    while _k < ArrayLength(_cost) {
+        let _have = ml_count(_cost[_k][0])
+        if _have < _cost[_k][1] {
+            if _text != "" { _text += ", " }
+            _text += ml_item_name(_cost[_k][0]) + " " + String(_have) + "/" + String(_cost[_k][1])
+        }
+        _k += 1
+    }
+    return _text
+}
+
+-- The cost with the materials first that are not all loose in the bag and stash (some are in another
+-- mod's storage cases). If those cannot be taken, the payment fails before the loose ones are touched:
+-- little has to go back.
+ml_pay_order = func(_cost) {
+    let _loose = {}
+    let _add = func(_items, _sum) {
+        let _i = 0
+        while _i < ArrayLength(_items) {
+            let _l = _items[_i]
+            let _had = StructGet(_sum, _l.item)
+            if _had == undefined { _had = 0 }
+            StructSet(_sum, _l.item, _had + _l.quantity)
+            _i += 1
+        }
+    }
+    _add(InventoryGetItems(), _loose)
+    let _n = StashPageCount()
+    let _p = 0
+    while _p < _n {
+        _add(StashGetPage(_p), _loose)
+        _p += 1
+    }
+    let _first = []
+    let _then = []
+    let _k = 0
+    while _k < ArrayLength(_cost) {
+        let _have = StructGet(_loose, _cost[_k][0])
+        if _have == undefined { _have = 0 }
+        if _have < _cost[_k][1] { ArrayPush(_first, _cost[_k]) } else { ArrayPush(_then, _cost[_k]) }
+        _k += 1
+    }
+    _k = 0
+    while _k < ArrayLength(_then) {
+        ArrayPush(_first, _then[_k])
+        _k += 1
+    }
+    return _first
+}
+
+-- Pays item by item, each checked by counting again. Returns "" when all was paid, else which item
+-- did not come out in full (it stops there). ml_paid then lists what did come out: [[item, qty], ...].
+ml_pay = func(_cost, _kit) {
+    ml_paid = []
+    let _k = 0
+    while _k < ArrayLength(_cost) {
+        let _id = _cost[_k][0]
+        let _need = _cost[_k][1]
+        let _before = ml_count(_id)
+        let _done = ml_take(_id, _need)
+        let _taken = _before - ml_count(_id)
+        -- the game's answer counts; the recount covers a game that answers nothing (another mod
+        -- may hand an item back while it is taken, which makes the recount alone look short)
+        if _taken >= _need { _done = true }
+        if !_done {
+            -- counted, but out of that call's reach: the rest as crafting takes it
+            ml_take_recipe(_kit, _id, _need - Max(_taken, 0))
+            _taken = _before - ml_count(_id)
+            if _taken >= _need { _done = true }
+        }
+        if !_done {
+            if _taken > 0 { ArrayPush(ml_paid, [_id, _taken]) }
+            return ml_item_name(_id) + ": " + String(_taken) + " of " + String(_need) + " taken"
+        }
+        if _taken > 0 { ArrayPush(ml_paid, [_id, _taken]) }
+        _k += 1
+    }
+    return ""
+}
+
+-- Gives back what a failed payment took (ml_paid), into the bag; the game puts what does not fit in a
+-- box at the player's feet, which is gone in the next room. Returns true when all of it is back with
+-- the player (quick slots count: the game may fill a stack there).
+ml_give_back = func() {
+    let _f = StructGet(ml_fn, "inventory_add_item")
+    let _count = StructGet(ml_fn, "inventory_and_stash_get_total_of_item")
+    if _count == undefined { _count = ml_count }
+    let _all = true
+    let _k = 0
+    while _k < ArrayLength(ml_paid) {
+        let _id = ml_paid[_k][0]
+        let _qty = ml_paid[_k][1]
+        if _f == undefined { _all = false } else {
+            let _before = _count(_id)
+            _f(_id, _qty)
+            if _count(_id) - _before < _qty { _all = false }
+        }
+        _k += 1
+    }
+    return _all
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Text
+-- ---------------------------------------------------------------------------------------------
+
+ml_module_name = func(_m) {
+    let _f = StructGet(ml_fn, "base_module_get_name")
+    if _f != undefined {
+        let _s = _f(_m)
+        if IsString(_s) { if _s != "" { return _s } }
+    }
+    return ml_names[_m]
+}
+
+ml_item_name = func(_id) {
+    let _s = ItemGetName(_id)
+    if IsString(_s) { if _s != "" { return _s } }
+    return _id
+}
+
+ml_num = func(_v, _digits) {
+    let _p = Power(10, _digits)
+    return String(Round(_v * _p) / _p)
+}
+
+ml_fmt = func(_show, _v) {
+    let _style = _show[1]
+    if _style == "x" { return "x" + ml_num(_v, 2) }
+    if _style == "+" { return "+" + ml_num(_v, 1) }
+    if _style == "kg" { return "+" + ml_num(_v, 1) + " kg" }
+    return ml_num(_v * _show[2], 1)
+}
+
+-- "Stamina +20 -> +27.5, ..." from the top vanilla level to reinforcement E
+ml_stats = func(_m, _E) {
+    if _m == ml_storage {
+        let _pages = ml_api.variable_global_get("storage_slot_unlocked")
+        return "+1 stash page (" + String(_pages) + " of " + String(ml_page_cap) + " now)"
+    }
+    let _text = ""
+    let _rows = ml_table[_m].rows
+    let _r = 0
+    while _r < ArrayLength(_rows) {
+        let _show = StructGet(ml_show, "s" + String(_rows[_r][0]))
+        if _show != undefined {
+            if _rows[_r][5] != "flat" {
+                if _text != "" { _text += ", " }
+                _text += _show[0] + " " + ml_fmt(_show, _rows[_r][4]) + " -> " + ml_fmt(_show, ml_value(_rows[_r], _E))
+            }
+        }
+        _r += 1
+    }
+    if _m == ml_scavenger { _text += ", crate rarity x" + ml_num(1 + ml_scav_rarity * ml_S(_E), 2) }
+    return _text
+}
+
+ml_cost_text = func(_cost) {
+    let _text = ""
+    let _k = 0
+    while _k < ArrayLength(_cost) {
+        if _text != "" { _text += ", " }
+        _text += ml_item_name(_cost[_k][0]) + " x" + String(_cost[_k][1])
+        _k += 1
+    }
+    return _text
+}
+
+ml_say = func(_text) {
+    let _f = StructGet(ml_fn, "scr_draw_text_with_box")
+    if _f != undefined { _f(_text) } else { ShowDebugMessage(_text) }
+}
+
+-- a message to act on: shown for 10 s (the game's own time is 190 frames)
+ml_say_long = func(_text) {
+    let _f = StructGet(ml_fn, "scr_draw_text_with_box")
+    if _f != undefined { _f(_text, true, 600) } else { ShowDebugMessage(_text) }
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The [F] rows at the slots
+-- ---------------------------------------------------------------------------------------------
+
+ml_can_reinforce = func(_m, _slot) {
+    if ml_buy_off { return false }
+    if ml_top(_m) < 0 { return false }
+    if !ml_occupied(_slot) { return false }
+    if _m == ml_storage {
+        if ml_api.variable_global_get("storage_slot_unlocked") >= ml_page_cap { return false }
+    }
+    return ml_recipe(_m) != undefined
+}
+
+ml_is_armed = func(_id, _m) {
+    if ml_armed != _id { return false }
+    if ml_armed_m != _m { return false }
+    if ml_armed_next != ml_E[_m] + 1 { return false }
+    return ml_tick <= ml_armed_until
+}
+
+ml_disarm = func() {
+    ml_armed = ""
+    ml_armed_m = -1
+    ml_armed_next = -1
+}
+
+ml_label = func(_m, _id) {
+    let _text = "Reinforce " + ml_module_name(_m) + " to +" + String(ml_E[_m] + 1)
+    if ml_is_armed(_id, _m) { _text = "Confirm: r" + StringCopy(_text, 2, StringLength(_text) - 1) }
+    return _text
+}
+
+ml_clear_prompts = func() {
+    let _ids = StructGetNames(ml_shown)
+    let _k = 0
+    while _k < ArrayLength(_ids) {
+        InteractableRemove(_ids[_k])
+        _k += 1
+    }
+    ml_shown = {}
+    ml_disarm()
+}
+
+ml_prompts = func() {
+    ml_next_prompts = ml_tick + ml_prompt_frames
+    if ml_ui_on {
+        -- the build screen sells reinforcements: no [F] rows
+        if ArrayLength(StructGetNames(ml_shown)) > 0 { ml_clear_prompts() }
+        return
+    }
+    if ml_armed != "" {
+        if ml_tick > ml_armed_until { ml_disarm() }
+    }
+    let _want = {}
+    let _bid = ml_api.variable_global_get("sl_base_id")
+    let _len = ml_api.array_length(_bid)
+    let _n = ml_api.instance_number(ml_obj_base)
+    let _k = 0
+    while _k < _n {
+        let _inst = ml_api.instance_find(ml_obj_base, _k)
+        let _slot = ml_api.variable_instance_get(_inst, "slot")
+        let _ok = false
+        if ml_api.is_real(_slot) {
+            if _slot >= 0 { if _slot < _len { _ok = true } }
+        }
+        if _ok {
+            let _m = _bid[_slot]
+            if ml_can_reinforce(_m, _slot) {
+                let _id = "mr_slot_" + String(_slot)
+                StructSet(_want, _id, {
+                    slot: _slot, m: _m, label: ml_label(_m, _id),
+                    x: ml_api.variable_instance_get(_inst, "x") + 24,
+                    y: ml_api.variable_instance_get(_inst, "y") + 24
+                })
+            }
+        }
+        _k += 1
+    }
+    let _old = StructGetNames(ml_shown)
+    _k = 0
+    while _k < ArrayLength(_old) {
+        if !StructExists(_want, _old[_k]) {
+            InteractableRemove(_old[_k])
+            StructRemove(ml_shown, _old[_k])
+        }
+        _k += 1
+    }
+    let _ids = StructGetNames(_want)
+    _k = 0
+    while _k < ArrayLength(_ids) {
+        let _w = StructGet(_want, _ids[_k])
+        let _s = StructGet(ml_shown, _ids[_k])
+        let _same = false
+        if _s != undefined {
+            if _s.label == _w.label {
+                if _s.x == _w.x { if _s.y == _w.y { _same = true } }
+            }
+        }
+        if !_same { InteractableAdd(_ids[_k], _w.x, _w.y, ml_prompt_radius, _w.label, ml_use) }
+        StructSet(ml_shown, _ids[_k], _w)
+        _k += 1
+    }
+}
+
+-- [F] on a slot: the first press shows the cost and what changes, the second (within 10 s) pays.
+ml_use = func(_id, _player) {
+    if ml_state != "on" { return }
+    let _w = StructGet(ml_shown, _id)
+    if _w == undefined { return }
+    let _m = _w.m
+    ml_next_prompts = 0
+    -- the slot must still hold this module (a row is up to half a second old)
+    let _bid = ml_api.variable_global_get("sl_base_id")
+    if _bid[_w.slot] != _m {
+        ml_disarm()
+        return
+    }
+    if !ml_can_reinforce(_m, _w.slot) {
+        ml_disarm()
+        return
+    }
+    let _next = ml_E[_m] + 1
+    let _title = ml_module_name(_m) + " +" + String(_next)
+    let _cost = ml_cost(_m, _next)
+    let _missing = ml_missing(_cost)
+    if _missing != "" {
+        ml_disarm()
+        ml_say(_title + " needs " + _missing)
+        return
+    }
+    if !ml_is_armed(_id, _m) {
+        ml_armed = _id
+        ml_armed_m = _m
+        ml_armed_next = _next
+        ml_armed_until = ml_tick + ml_arm_frames
+        ml_say(_title + ": " + ml_cost_text(_cost) + ". " + ml_stats(_m, _next) + ". Press again to confirm.")
+        return
+    }
+    ml_disarm()
+    ml_buy(_m, _next, _cost)
+}
+
+-- Pays for module m's reinforcement _next (counted just before) and grants it. Returns true when
+-- bought.
+ml_buy = func(_m, _next, _cost) {
+    let _title = ml_module_name(_m) + " +" + String(_next)
+    let _wrong = ml_pay(ml_pay_order(_cost), ml_kits[_m])
+    if _wrong != "" {
+        -- the count said yes but the game did not hand the items over: something else changes how
+        -- items are counted or taken. Nothing is granted and what was taken goes back.
+        let _took = ml_cost_text(ml_paid)
+        let _text = _title + " was not bought. Move the material to your bag or stash: " + _wrong + "."
+        let _log = _title + " NOT bought: the materials did not come out as counted (" + _wrong + ")."
+        if !ml_give_back() {
+            -- not once more: every try would cost materials again
+            ml_buy_off = true
+            ml_track_dirty = true          -- nothing to buy: no marks
+            ml_clear_prompts()
+            ml_ui_all = true
+            if StructGet(ml_fn, "inventory_add_item") == undefined {
+                _text = _title + " was not bought, and what was taken could not be given back: see the mod log."
+            } else {
+                _text = "Your bag is full: pick up the box at your feet BEFORE you leave the hideout, or its materials are lost. " + _text
+            }
+            _log += " Not all given back to the bag (" + _took + "): reinforcing is off until the next room or load; bonuses stay."
+        } else {
+            if _took != "" { _log += " Given back: " + _took + "." }
+        }
+        ml_log(_log)
+        ml_say_long(_text)
+        return false
+    }
+    ml_E[_m] = _next
+    FileDataWrite("plus_" + String(_m), _next)
+    ml_track_dirty = true      -- a tracked module's marks move on to the next reinforcement
+    if _m == ml_storage { ml_add_page() }
+    ml_log(_title + " bought (" + ml_cost_text(_cost) + ")")
+    ml_refresh_active()
+    ml_say(ml_module_name(_m) + " reinforced to +" + String(_next) + ". " + ml_stats(_m, _next))
+    return true
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Track: the next reinforcement's materials, marked as the game marks a tracked upgrade's
+-- ---------------------------------------------------------------------------------------------
+-- The game keeps what is tracked in its save (db_read_ext("general", "tracking", "items"): kit ids) and builds
+-- global.item_tracking_dict from it (item_tracking_reset -> item_tracking_material_reset): material
+-- id -> array of { track_type: "tracking type craft", item_get: the kit, item_req: the material,
+-- item_req_n: what the kit's recipe needs of it }. Every reset makes a new struct
+-- (__item_tracking_init); quests, the bench's and the build screen's Track, loading and quest dialogue
+-- reset it, and so does every room (obj_controller's Create loads the quests). Its readers:
+-- item_is_tracked (the key exists) marks items in loot, the bag and the stash; the item tooltip lists
+-- "Needed N to craft: <item_get's name>" (ui_inventory_tooltip_tracked_lines:
+-- track_type, item_get, item_req_n); Mod API ItemGetTracked; Quality of Life's counter sums item_req_n
+-- of entries whose item_get is an upgrade_base_kit.
+-- A reinforcement has no kit of its own and costs more than the top kit's recipe, and the game drops a
+-- top kit from its own tracking at every load (base_tracking_prune: that level is built). So this mod
+-- keeps its own flag per module (FileData track_<m>) and puts one entry per material, with the
+-- reinforcement's amounts and the top kit as item_get, in whatever dict the game holds: again after
+-- every reset, in every room. Its entries are its own structs, in arrays it puts in place of the
+-- game's (the game's entries stay in them); taking them out leaves no key that only they held.
+
+-- module m's next reinforcement can be tracked: at its vanilla top, with a recipe and a kit, Storage
+-- short of the page cap, while purchases are on and the card offers Track (so the marks can always be
+-- turned off where they were turned on)
+ml_track_can = func(_m) {
+    if !ml_ui_on { return false }
+    if !ml_ui_track_ok { return false }
+    if ml_buy_off { return false }
+    if ml_top(_m) < 0 { return false }
+    if _m == ml_storage {
+        if ml_api.variable_global_get("storage_slot_unlocked") >= ml_page_cap { return false }
+    }
+    if ml_recipe(_m) == undefined { return false }
+    return IsString(ml_kits[_m])
+}
+
+-- [[material, need, kit], ...] for every tracked module, and the same as text
+ml_track_want = func() {
+    let _out = []
+    let _m = 1
+    while _m <= 12 {
+        if ml_track_on[_m] {
+            if ml_track_can(_m) {
+                let _cost = ml_cost(_m, ml_E[_m] + 1)
+                let _k = 0
+                while _k < ArrayLength(_cost) {
+                    ArrayPush(_out, [_cost[_k][0], _cost[_k][1], ml_kits[_m]])
+                    _k += 1
+                }
+            }
+        }
+        _m += 1
+    }
+    return _out
+}
+
+ml_track_text = func(_list) {
+    let _s = ""
+    let _k = 0
+    while _k < ArrayLength(_list) {
+        _s += _list[_k][2] + ":" + _list[_k][0] + ":" + String(_list[_k][1]) + "|"
+        _k += 1
+    }
+    return _s
+}
+
+-- _e is one of this mod's entries
+ml_track_mine = func(_e) {
+    let _k = 0
+    while _k < ArrayLength(ml_track_made) {
+        if ml_track_made[_k] == _e { return true }
+        _k += 1
+    }
+    return false
+}
+
+-- This mod's entries out of the game's dict, if they are still in it (a reset since took them out
+-- already). A key left with nothing but them goes too: the game marks an item while its key exists.
+-- ml_track_dict stays set until the last entry is out: stopped by an error halfway, the next try takes
+-- out the rest.
+ml_track_remove = func() {
+    let _d = ml_track_dict
+    if _d == undefined { return }
+    if _d != ml_api.variable_global_get("item_tracking_dict") {
+        ml_track_dict = undefined
+        return
+    }
+    let _done = {}
+    let _k = 0
+    while _k < ArrayLength(ml_track_list) {
+        let _mat = ml_track_list[_k][0]
+        if !StructExists(_done, _mat) {
+            StructSet(_done, _mat, true)
+            let _arr = StructGet(_d, _mat)
+            if ml_is_array(_arr) {
+                let _keep = []
+                let _n = ml_api.array_length(_arr)
+                let _i = 0
+                while _i < _n {
+                    if !ml_track_mine(_arr[_i]) { ArrayPush(_keep, _arr[_i]) }
+                    _i += 1
+                }
+                if ArrayLength(_keep) > 0 { StructSet(_d, _mat, _keep) } else { StructRemove(_d, _mat) }
+            }
+        }
+        _k += 1
+    }
+    ml_track_dict = undefined
+}
+
+-- Puts this mod's entries in dict _d: per material, a new array with the game's entries and this mod's.
+-- Each entry is on record (ml_track_made, ml_track_dict) before it goes in, so an error halfway leaves
+-- nothing that ml_track_remove would not find.
+ml_track_add = func(_d) {
+    ml_track_made = []
+    ml_track_dict = _d
+    let _k = 0
+    while _k < ArrayLength(ml_track_list) {
+        let _mat = ml_track_list[_k][0]
+        let _e = { track_type: ml_track_type, item_get: ml_track_list[_k][2], item_req: _mat,
+                   item_req_n: ml_track_list[_k][1] }
+        let _new = []
+        let _arr = StructGet(_d, _mat)
+        if ml_is_array(_arr) {
+            let _n = ml_api.array_length(_arr)
+            let _i = 0
+            while _i < _n {
+                ArrayPush(_new, _arr[_i])
+                _i += 1
+            }
+        }
+        ArrayPush(_new, _e)
+        ArrayPush(ml_track_made, _e)
+        StructSet(_d, _mat, _new)
+        _k += 1
+    }
+}
+
+-- Every Begin Step, in every room: the marks follow what is tracked, and come back after a reset.
+ml_track_step = func() {
+    if !ml_track_ok { return }
+    ml_track_busy = true
+    if ml_track_load {
+        ml_track_load = false
+        ml_track_read()
+    }
+    if ml_track_dirty or (ml_tick >= ml_track_next) {
+        ml_track_dirty = false
+        ml_track_next = ml_tick + ml_refresh_frames
+        let _want = ml_track_want()
+        let _sig = ml_track_text(_want)
+        if _sig != ml_track_sig {
+            ml_track_remove()
+            ml_track_list = _want
+            ml_track_sig = _sig
+        }
+    }
+    let _d = ml_api.variable_global_get("item_tracking_dict")
+    if ml_api.is_struct(_d) {
+        if _d != ml_track_dict {
+            ml_track_dict = undefined
+            if ArrayLength(ml_track_list) > 0 { ml_track_add(_d) }
+        }
+    }
+    ml_track_busy = false
+}
+
+-- At each Begin Step, first: the track code (its own step, or the toggle's part of the screen's step)
+-- stopped with an error last step. Track goes off; the screen's step, stopped inside Track's part, is
+-- not at fault and goes on.
+ml_track_check = func() {
+    if ml_track_busy {
+        ml_track_busy = false
+        ml_ui_busy = false
+        ml_track_off("the track code stopped with an error")
+    }
+}
+
+-- Takes the marks away (the mod stops or unloads): the game's own tracking is left as it is.
+ml_track_clear = func() {
+    if ml_api != undefined { ml_track_remove() }
+    ml_track_dict = undefined
+    ml_track_list = []
+    ml_track_sig = ""
+    ml_track_made = []
+    ml_track_dirty = true
+}
+
+ml_track_off = func(_why) {
+    ml_ui_enter_rev = -1           -- an Enter on its way may have been meant for the toggle going now
+    ml_ui_enter_was = false
+    ml_ui_enter_block = ml_tick    -- and Enter in this step (the toggle was on screen in its frame)
+    ml_track_ok = false
+    ml_log("Track switched off: " + _why + ". Bonuses and purchases are not affected.")
+    if ml_ui_data != undefined {
+        StructSet(ml_ui_data, "mr_track_draw", undefined)     -- no toggle on the card from now on
+        StructSet(ml_ui_data, "mr_track", -1)
+    }
+    ml_track_clear()
+}
+
+-- Track on or off for module m (the build screen's toggle)
+ml_track_set = func(_m, _on) {
+    ml_track_on[_m] = _on
+    let _v = 0
+    if _on { _v = 1 }
+    FileDataWrite("track_" + String(_m), _v)
+    ml_track_dirty = true
+}
+
+
+-- ---------------------------------------------------------------------------------------------
+-- The build screen
+-- ---------------------------------------------------------------------------------------------
+-- base_site.ui (the build screen) fills a built slot's body from ZS_vanilla/ui/base_site_built.ui.
+-- While this mod runs, that file's entry in the UI's file table points at ui/mr_site_built.ui
+-- (Quality of Life replaces screens the same way): it builds what the vanilla file builds, but its
+-- card draws this mod's card when there is one for the module, and an Upgrade button sits where the
+-- game's own (hidden at the top level) would be. The two sides share plain values in the UI's data
+-- struct (`data` in .ui files):
+--   mr_cards  this mod: per module, undefined or { mrRev, mrWidth, mrLayout, mrLabel, mrCan, mrRect }
+--   mr_dead   this mod sets 0 every Begin Step, the card adds 1 every UI step: past 30, vanilla
+--   mr_rev    this mod: a counter, one up per card laid out (kept in data across mod reloads)
+--   mr_buy    the button: the mrRev of the card clicked; this mod takes it (and sets -1)
+--   mr_track  the Track toggle: the mrRev of the card whose Track was clicked; this mod takes it (-1)
+--   mr_tracked  this mod: a new array of 13 each time, true where a module's Track is on. Kept out of
+--             the cards: turning Track on or off must not change the revision an Upgrade click carries
+--   mr_track_draw  this mod: the game's ux_toggle_draw (x, y, on, label, lit), or undefined (no Track)
+--   mr_track_hover the file: the revision of the card whose Track the pointer is on, else -1 (Enter turns it)
+--   mr_drawn  the card: the mrRev it drew last (-1: the game's card). A click or Enter buys only that one
+--   mr_seen   the card: the module on screen, and mr_seen_w its width (the button shows only while
+--             the mod's card is laid out at that width)
+--   mr_body   the .ui sets 1 when it runs, and the card in every draw (2: it ran for an older
+--             build screen, without the kit). This mod sets 0 when it points the file at it, and when
+--             the screen closes: each opening shows again that the file runs
+-- mrLayout is the game's own card layout (base_card_layout), turned from the top level's one panel
+-- and note into Now / Next level panels and the materials, as the game lays out a level below the top.
+-- A card also carries mrTrackRect and mrTrackLabel: the Track toggle's box and text (mrTrackRect
+-- undefined: no Track on this card).
+
+ml_ui_off = func(_why) {
+    ml_ui_restore()
+    if ml_ui_why != _why {
+        ml_ui_why = _why
+        ml_log("build screen left vanilla: " + _why + ". Reinforce with [F] at the slots.")
+    }
+    return false
+}
+
+-- Points the file back at the game's, if it is still this mod's; the card and button go vanilla.
+ml_ui_restore = func() {
+    if ml_ui_data != undefined {
+        StructSet(ml_ui_data, "mr_cards", undefined)
+        StructSet(ml_ui_data, "mr_dead", ml_ui_dead)
+        StructSet(ml_ui_data, "mr_buy", -1)
+        StructSet(ml_ui_data, "mr_track", -1)
+        StructSet(ml_ui_data, "mr_track_hover", -1)
+        StructSet(ml_ui_data, "mr_tracked", undefined)
+        StructSet(ml_ui_data, "mr_track_draw", undefined)
+    }
+    ml_ui_enter_rev = -1
+    ml_ui_enter_was = false
+    if ml_ui_on {
+        ml_ui_on = false
+        ml_track_dirty = true          -- no toggle now: no marks
+        if StructGet(ml_ui_entry, "__absolutePath") == ml_ui_mine { ml_ui_point(ml_ui_entry, ml_ui_vanilla) }
+        ml_next_prompts = 0
+    }
+}
+
+-- the next time the screen opens it reads and compiles _path (the UI compiles a file once, until its
+-- hash is cleared)
+ml_ui_point = func(_e, _path) {
+    StructSet(_e, "__absolutePath", _path)
+    StructSet(_e, "__hash", undefined)
+    StructSet(_e, "__function", undefined)
+    return StructGet(_e, "__absolutePath") == _path
+}
+
+-- Points the build screen's body at this mod's file. Returns true when it is (or already was).
+ml_ui_apply = func() {
+    if ml_ui_on {
+        if StructGet(ml_ui_entry, "__absolutePath") != ml_ui_mine {
+            ml_ui_on = false           -- another mod pointed it elsewhere since: leave it to that mod
+            return ml_ui_off("another mod replaced the build screen's body")
+        }
+        if !ml_api.file_exists(ml_ui_mine) { return ml_ui_off("ui/mr_site_built.ui is missing") }
+        return true
+    }
+    let _i = 0
+    while _i < ArrayLength(ml_ui_api) {
+        if StructGet(ml_api, ml_ui_api[_i]) == undefined { return ml_ui_off("the GML interface lacks " + ml_ui_api[_i]) }
+        _i += 1
+    }
+    _i = 0
+    while _i < ArrayLength(ml_ui_fns) {
+        let _f = ml_lookup_fn(ml_ui_fns[_i])
+        if _f == undefined { return ml_ui_off("game function not found: " + ml_ui_fns[_i]) }
+        StructSet(ml_fn, ml_ui_fns[_i], _f)
+        _i += 1
+    }
+    -- Enter on the keyboard and the button's width (as the game sizes Upgrade): optional
+    ml_ui_enter_ok = true
+    _i = 0
+    while _i < ArrayLength(ml_ui_enter_fns) {
+        let _f = ml_lookup_fn(ml_ui_enter_fns[_i])
+        if _f == undefined { ml_ui_enter_ok = false }
+        StructSet(ml_fn, ml_ui_enter_fns[_i], _f)
+        _i += 1
+    }
+    -- Track: optional too (without it the card has no Track toggle, and nothing is marked)
+    ml_ui_track_ok = true
+    _i = 0
+    while _i < ArrayLength(ml_ui_track_fns) {
+        let _f = ml_lookup_fn(ml_ui_track_fns[_i])
+        if _f == undefined { ml_ui_track_ok = false }
+        StructSet(ml_fn, ml_ui_track_fns[_i], _f)
+        _i += 1
+    }
+    -- its box is left of Upgrade's, which the mod works out with the width functions
+    if StructGet(ml_fn, "menu_text_width") == undefined { ml_ui_track_ok = false }
+    if StructGet(ml_fn, "menu_keycap_width") == undefined { ml_ui_track_ok = false }
+    let _glob = StructGet(ml_fn, "__uiGlobal")
+    let _ui = _glob()
+    if !ml_api.is_struct(_ui) { return ml_ui_off("the UI's file table was not found") }
+    let _files = StructGet(_ui, "__fileDict")
+    let _dir = StructGet(_ui, "__fileDirectory")
+    let _data = StructGet(_ui, "__dataStruct")
+    if !ml_api.is_struct(_files) { return ml_ui_off("the UI's file table was not found") }
+    if !IsString(_dir) { return ml_ui_off("the UI's file folder was not found") }
+    if !ml_api.is_struct(_data) { return ml_ui_off("the UI's data struct was not found") }
+    let _vanilla = _dir + ml_ui_key
+    if !ml_api.file_exists(_vanilla) { return ml_ui_off("the game's build-screen file was not found") }
+    if ml_api.string_lower(ml_api.md5_file(_vanilla)) != ml_ui_md5 { return ml_ui_off("the game's build-screen file is not the one this mod was made for (a game update)") }
+    let _cardf = _dir + ml_ui_card_key
+    if !ml_api.file_exists(_cardf) { return ml_ui_off("the game's card file was not found") }
+    if ml_api.string_lower(ml_api.md5_file(_cardf)) != ml_ui_card_md5 { return ml_ui_off("the game's card file is not the one this mod was made for (a game update)") }
+    let _folder = undefined
+    if IsStruct(ml_owner) { _folder = StructGet(ml_owner, "file_path") }
+    if !IsString(_folder) { return ml_ui_off("this mod's folder is unknown") }
+    let _mine = _folder + ml_ui_file
+    if !ml_api.file_exists(_mine) { return ml_ui_off("ui/mr_site_built.ui is missing") }
+    let _e = StructGet(_files, ml_ui_key)
+    if _e == undefined {
+        let _ensure = StructGet(ml_fn, "__uiFileEnsure")
+        _e = _ensure(ml_ui_key)        -- the entry the game makes on the first opening
+    }
+    if !ml_api.is_struct(_e) { return ml_ui_off("the UI's file entry has another shape") }
+    if StructGet(_files, ml_ui_key) != _e { return ml_ui_off("the UI's file entry has another shape") }
+    if StructGet(_e, "__path") != ml_ui_key { return ml_ui_off("the UI's file entry has another shape") }
+    let _prior = StructGet(_e, "__absolutePath")
+    if !IsString(_prior) { return ml_ui_off("the UI's file entry has another shape") }
+    if _prior != _vanilla {
+        if _prior != _mine { return ml_ui_off("another mod replaces the build screen's body (" + _prior + ")") }
+    }
+    ml_ui_data = _data
+    StructSet(_data, "mr_cards", undefined)
+    StructSet(_data, "mr_dead", ml_ui_dead)
+    StructSet(_data, "mr_buy", -1)
+    StructSet(_data, "mr_seen", undefined)
+    StructSet(_data, "mr_drawn", -1)
+    StructSet(_data, "mr_body", 0)
+    StructSet(_data, "mr_track", -1)
+    StructSet(_data, "mr_track_hover", -1)
+    let _tdraw = undefined
+    if ml_ui_track_ok {
+        if ml_track_ok { _tdraw = StructGet(ml_fn, "ux_toggle_draw") }
+    }
+    StructSet(_data, "mr_track_draw", _tdraw)
+    ml_ui_send_tracked()
+    if !IsNumber(StructGet(_data, "mr_rev")) { StructSet(_data, "mr_rev", 0) }
+    if !ml_ui_point(_e, _mine) { return ml_ui_off("the UI's file entry kept its path") }
+    ml_ui_on = true
+    ml_ui_entry = _e
+    ml_ui_mine = _mine
+    ml_ui_vanilla = _vanilla
+    ml_ui_was_open = false
+    ml_ui_nobody = 0
+    if ml_ui_why != "on" {
+        ml_ui_why = "on"
+        ml_log("build screen: reinforcements are bought on the module's card (" + _mine + ")")
+    }
+    ml_clear_prompts()
+    return true
+}
+
+-- what module m does at reinforcement E, one line per bonus
+ml_card_lines = func(_m, _E) {
+    let _out = []
+    if _m == ml_storage {
+        -- each reinforcement adds a page; E above the current is the page it adds
+        let _pages = ml_api.variable_global_get("storage_slot_unlocked") + _E - ml_E[_m]
+        ArrayPush(_out, "Stash pages " + String(Min(_pages, ml_page_cap)) + " of " + String(ml_page_cap))
+        return _out
+    }
+    let _rows = ml_table[_m].rows
+    let _r = 0
+    while _r < ArrayLength(_rows) {
+        let _show = StructGet(ml_show, "s" + String(_rows[_r][0]))
+        if _show != undefined {
+            if _rows[_r][5] != "flat" { ArrayPush(_out, _show[0] + " " + ml_fmt(_show, ml_value(_rows[_r], _E))) }
+        }
+        _r += 1
+    }
+    if _m == ml_scavenger { ArrayPush(_out, "Crate rarity x" + ml_num(1 + ml_scav_rarity * ml_S(_E), 2)) }
+    return _out
+}
+
+ml_plus = func(_E) {
+    if _E > 0 { return " +" + String(_E) }
+    return ""
+}
+
+-- the vanilla rows of an array of strings, as base_card_wrap_lines makes them (wraps at _w)
+ml_card_wrap = func(_lines, _w) {
+    let _f = StructGet(ml_fn, "base_card_wrap_lines")
+    return _f(_lines, _w)
+}
+
+-- Module m's card at width _W, or undefined (then the .ui draws the vanilla card). The game's own
+-- layout of the top level, turned into what it lays out below the top (base_card_layout: two
+-- panels, the materials with have / need, the "Short:" line).
+ml_card_build = func(_m, _W, _H) {
+    let _E = ml_E[_m]
+    let _next = _E + 1
+    let _cost = ml_cost(_m, _next)
+    let _layout = StructGet(ml_fn, "base_card_layout")
+    let _rh = StructGet(ml_fn, "base_card_rows_height")
+    let _rects = StructGet(ml_fn, "ux_mat_rects")
+    let _pwrap = StructGet(ml_fn, "pda_wrap")
+    let _tr = StructGet(ml_fn, "ux_cb_tr")
+    let _lvs = StructGet(ml_fn, "ux_base_level_short")
+    let _ntitle = StructGet(ml_fn, "base_card_next_title")
+    let _L = _layout(_m, _W, false)
+    -- only the shape of the top level: one panel and the "highest level" note
+    if !ml_api.is_struct(_L) { return undefined }
+    let _p0 = StructGet(_L, "panels")
+    if !ml_is_array(_p0) { return undefined }
+    if ml_api.array_length(_p0) != 1 { return undefined }
+    if !ml_api.is_struct(StructGet(_L, "note")) { return undefined }
+    if !IsNumber(StructGet(_L, "y_panels")) { return undefined }
+    if StructGet(_L, "width") != _W { return undefined }
+    let _top = ml_top(_m)
+    let _cw = Floor((_W - 48) / 2)
+    let _now_lines = ml_card_lines(_m, _E)
+    let _next_lines = ml_card_lines(_m, _next)
+    let _nr = ml_card_wrap(_now_lines, _cw - 72)
+    let _xr = ml_card_wrap(_next_lines, _cw - 72)
+    let _now_title = StringReplace(_tr("ui.ux_base_now"), "[LEVEL]", _lvs(_top) + ml_plus(_E))
+    let _next_title = _ntitle(String(_top) + " +" + String(_next))
+    let _panels = [
+        { x: 0, w: _cw, title: _now_title, lines: _now_lines, rows: _nr, cols: 1 },
+        { x: _W - _cw, w: _cw, title: _next_title, lines: _next_lines, rows: _xr, cols: 1 }
+    ]
+    let _rows_h = Max(180, Max(_rh(_nr, 0, ml_api.array_length(_nr)), _rh(_xr, 0, ml_api.array_length(_xr))))
+    let _panel_h = 52 + _rows_h + 12
+    let _y = StructGet(_L, "y_panels") + _panel_h + 20
+    let _y_mats = _y
+    -- the materials, counted as the game counts a level's (crafting_material_count: bag and stash)
+    let _mats = []
+    let _oks = []
+    let _short = []
+    let _can = true
+    let _k = 0
+    while _k < ArrayLength(_cost) {
+        let _id = _cost[_k][0]
+        let _need = _cost[_k][1]
+        let _have = ml_count(_id)
+        let _ok = _have >= _need
+        ArrayPush(_mats, { item: _id, have: _have, need: _need, ok: _ok })
+        ArrayPush(_oks, _ok)
+        if !_ok {
+            _can = false
+            ArrayPush(_short, ml_item_name(_id))
+        }
+        _k += 1
+    }
+    let _n = ArrayLength(_mats)
+    let _rc = _rects(_n, 0, _y + 48, _W, 3)
+    _y += 48 + Ceil(_n / 3) * 72
+    let _y_no_short = _y
+    let _stext = ""
+    let _srows = []
+    if ArrayLength(_short) > 0 {
+        let _names = ""
+        _k = 0
+        while _k < ArrayLength(_short) {
+            if _k > 0 { _names += ", " }
+            _names += _short[_k]
+            _k += 1
+        }
+        _stext = StringReplace(_tr("ui.ux_base_short"), "[ITEMS]", _names)
+        let _sr = _pwrap(_stext, "font_munro_24", _W)
+        let _c = ml_api.array_length(_sr)
+        _srows = [_stext]
+        if _c > 0 { _srows = [_sr[0]] }
+        if _c > 1 {
+            let _rest = _sr[1]
+            let _q = 2
+            while _q < _c {
+                _rest += " " + _sr[_q]
+                _q += 1
+            }
+            ArrayPush(_srows, _rest)
+        }
+        _y += 24 + 32 * (ArrayLength(_srows) - 1)
+    }
+    -- taller than the card box: the red rows already say what is short
+    if _y > _H {
+        if _stext != "" {
+            _stext = ""
+            _srows = []
+            _y = _y_no_short
+        }
+    }
+    StructSet(_L, "panels", _panels)
+    StructSet(_L, "panel_h", _panel_h)
+    StructSet(_L, "note", undefined)
+    StructSet(_L, "y_note", 0)
+    StructSet(_L, "y_mats", _y_mats)
+    StructSet(_L, "mats", _mats)
+    StructSet(_L, "oks", _oks)
+    StructSet(_L, "rects", _rc)
+    StructSet(_L, "short", _stext)
+    StructSet(_L, "short_rows", _srows)
+    StructSet(_L, "height", _y)
+    -- the button: "Upgrade (Lv 4 +3)", as the game labels Upgrade with the level it leads to
+    let _lget = StructGet(ml_fn, "language_get_string")
+    let _label = _lget("ui.base_upgrade") + " (" + _lvs(_top) + " +" + String(_next) + ")"
+    -- everything the card and button show: the same, and the card keeps its revision
+    let _rect = ml_ui_button_rect(_label)
+    -- Track sits left of it, as the game places its Track left of Upgrade (ux_site_rect "site track")
+    let _tlabel = _lget("ui.base_track")
+    let _trect = ml_ui_track_rect(_rect, _tlabel)
+    let _sig = String(_W) + "|" + String(_H) + "|" + _label + "|" + _now_title + "|" + _next_title + "|" + _stext
+    if _rect != undefined { _sig += "|" + String(_rect[0]) }
+    if _trect != undefined { _sig += "|" + _tlabel + "|" + String(_trect[0]) }
+    _k = 0
+    while _k < ArrayLength(_now_lines) {
+        _sig += "|" + _now_lines[_k]
+        _k += 1
+    }
+    _k = 0
+    while _k < ArrayLength(_next_lines) {
+        _sig += "|" + _next_lines[_k]
+        _k += 1
+    }
+    _k = 0
+    while _k < ArrayLength(_mats) {
+        _sig += "|" + _mats[_k].item + ":" + String(_mats[_k].have) + "/" + String(_mats[_k].need)
+        _k += 1
+    }
+    return { mrRev: 0, mrWidth: _W, mrLayout: _L, mrLabel: _label, mrCan: _can, mrRect: _rect, mrSig: _sig,
+             mrTrackRect: _trect, mrTrackLabel: _tlabel }
+}
+
+-- The Track toggle's box left of Upgrade's box _up, as ux_site_rect places "site track" while Upgrade
+-- shows: r = Upgrade's left - 40, [r - ux_toggle_width(label) - 8, 904, r, 960]. Undefined (no Track)
+-- without the toggle functions or Upgrade's box.
+ml_ui_track_rect = func(_up, _label) {
+    if !ml_ui_track_ok { return undefined }
+    if _up == undefined { return undefined }
+    if !IsString(_label) { return undefined }
+    let _tw = StructGet(ml_fn, "ux_toggle_width")
+    let _r = _up[0] - 40
+    return [_r - _tw(_label) - 8, 904, _r, 960]
+}
+
+-- where the game puts Upgrade with this label: ux_site_rect's "site build" box, [1784 - w, 896, 1784, 968],
+-- with w as ux_site_build_width works it out for a label. Not ux_site_rect itself: it reads the selected
+-- slot (base_get_occupied), and before the screen first opens there is none (the game stops on that).
+-- Without the width functions: undefined, and the .ui takes the game's box when the screen opens.
+ml_ui_button_rect = func(_label) {
+    let _tw = StructGet(ml_fn, "menu_text_width")
+    let _kw = StructGet(ml_fn, "menu_keycap_width")
+    if _tw == undefined { return undefined }
+    if _kw == undefined { return undefined }
+    let _w = Max(360, Ceil((_tw(_label, "font_munro_32px") + _kw("Enter|a", "font_munro_24") + 12 + 64) / 4) * 4)
+    return [1784 - _w, 896, 1784, 968]
+}
+
+-- module m is built in a slot
+ml_installed = func(_m) {
+    let _bid = ml_api.variable_global_get("sl_base_id")
+    let _n = ml_api.array_length(_bid)
+    let _s = 0
+    while _s < _n {
+        if _bid[_s] == _m {
+            if ml_occupied(_s) { return true }
+        }
+        _s += 1
+    }
+    return false
+}
+
+-- module m can be reinforced now and is in a slot (the slot is checked again at the purchase)
+ml_card_can = func(_m) {
+    if ml_buy_off { return false }
+    if ml_top(_m) < 0 { return false }
+    if !ml_installed(_m) { return false }
+    if _m == ml_storage {
+        if ml_api.variable_global_get("storage_slot_unlocked") >= ml_page_cap { return false }
+    }
+    return ml_recipe(_m) != undefined
+}
+
+-- Lays out module m's card again (or takes it away) and publishes every card.
+ml_ui_publish = func(_m) {
+    ml_ui_card(_m)
+    ml_ui_send()
+}
+
+-- module m's card laid out again (or taken away), not yet published. The same as the one on offer:
+-- that one stays, with its revision (a click carries the revision its button showed)
+ml_ui_card = func(_m) {
+    let _card = undefined
+    if ml_card_can(_m) {
+        let _site = StructGet(ml_fn, "ux_site_rect")
+        let _box = _site("card built")
+        let _W = _box[2] - _box[0]
+        let _seen = StructGet(ml_ui_data, "mr_seen_w")
+        if IsNumber(_seen) { if _seen > 0 { _W = _seen } }   -- the width the card is drawn at
+        _card = ml_card_build(_m, _W, _box[3] - _box[1])
+    }
+    if _card != undefined {
+        let _old = ml_ui_cards[_m]
+        if _old != undefined {
+            if _old.mrSig == _card.mrSig { return }
+        }
+        let _rev = StructGet(ml_ui_data, "mr_rev")
+        if !IsNumber(_rev) { _rev = 0 }
+        _rev += 1
+        StructSet(ml_ui_data, "mr_rev", _rev)
+        StructSet(_card, "mrRev", _rev)
+    }
+    ml_ui_cards[_m] = _card
+}
+
+-- a new array each time, so the .ui never sees one being changed
+ml_ui_send = func() {
+    let _out = []
+    let _m = 0
+    while _m < 13 {
+        ArrayPush(_out, ml_ui_cards[_m])
+        _m += 1
+    }
+    StructSet(ml_ui_data, "mr_cards", _out)
+}
+
+ml_ui_publish_all = func() {
+    let _m = 1
+    while _m <= 12 {
+        ml_ui_card(_m)
+        _m += 1
+    }
+    ml_ui_send()
+    ml_ui_send_tracked()
+}
+
+-- which modules' Track is on, for the toggles (a new array each time)
+ml_ui_send_tracked = func() {
+    let _out = []
+    let _m = 0
+    while _m < 13 {
+        ArrayPush(_out, ml_track_on[_m] == true)
+        _m += 1
+    }
+    StructSet(ml_ui_data, "mr_tracked", _out)
+}
+
+-- A click on the Track toggle of the card of revision _rev: Track on or off for its module. Only the
+-- card on screen, for the slot open now, with no popup over it (as a purchase).
+ml_ui_track = func(_rev) {
+    let _m = 1
+    let _hit = -1
+    while _m <= 12 {
+        if ml_ui_cards[_m] != undefined {
+            if ml_ui_cards[_m].mrRev == _rev { _hit = _m }
+        }
+        _m += 1
+    }
+    if _hit < 0 { return }
+    if StructGet(ml_ui_data, "mr_drawn") != _rev { return }
+    if ml_ui_cards[_hit].mrTrackRect == undefined { return }
+    if ml_ui_slot(_hit) < 0 { return }
+    ml_track_set(_hit, !ml_track_on[_hit])
+    ml_ui_send_tracked()
+}
+
+-- ml_ui_track from the screen's step, as Track's code: an error in it switches off Track only
+-- (ml_track_check), not the screen
+ml_ui_track_req = func(_rev) {
+    if !ml_track_ok { return }
+    ml_track_busy = true
+    ml_ui_track(_rev)
+    ml_track_busy = false
+}
+
+-- the slot the open build screen shows, when it holds module m at its top level; else -1
+ml_ui_slot = func(_m) {
+    let _root = StructGet(ml_fn, "uiLayerGetRoot")
+    if _root(ml_ui_layer) == undefined { return -1 }
+    let _live = StructGet(ml_fn, "ux_layer_live")
+    if !_live(ml_ui_layer) { return -1 }              -- a popup (the uninstall confirm) is on top
+    let _slot = StructGet(ml_ui_data, "base_slot_selected")
+    if !IsNumber(_slot) { return -1 }
+    let _bid = ml_api.variable_global_get("sl_base_id")
+    if _slot < 0 { return -1 }
+    if _slot >= ml_api.array_length(_bid) { return -1 }
+    if _slot != Floor(_slot) { return -1 }
+    if _bid[_slot] != _m { return -1 }
+    if !ml_occupied(_slot) { return -1 }
+    return _slot
+}
+
+-- A click (or Enter) on the card of revision _rev: buys module m's next reinforcement.
+ml_ui_buy = func(_rev) {
+    let _m = 1
+    let _hit = -1
+    while _m <= 12 {
+        if ml_ui_cards[_m] != undefined {
+            if ml_ui_cards[_m].mrRev == _rev { _hit = _m }
+        }
+        _m += 1
+    }
+    if _hit < 0 { return }                            -- not a card on offer now (stale click)
+    if StructGet(ml_ui_data, "mr_drawn") != _rev { return }   -- not the card on screen (the game's, or not drawn yet)
+    let _slot = ml_ui_slot(_hit)
+    if _slot < 0 { return }
+    if !ml_can_reinforce(_hit, _slot) { return }
+    let _next = ml_E[_hit] + 1
+    let _cost = ml_cost(_hit, _next)
+    let _missing = ml_missing(_cost)
+    if _missing != "" {
+        -- as the game's Upgrade does when something is short: say what
+        ml_say(ml_module_name(_hit) + " +" + String(_next) + " needs " + _missing)
+        return
+    }
+    if !ml_ui_cards[_hit].mrCan {
+        -- the card said short (counted before the materials came): show it again, buy nothing
+        ml_ui_publish(_hit)
+        return
+    }
+    ml_buy(_hit, _next, _cost)
+    ml_ui_publish(_hit)
+}
+
+-- Enter, as the game reads it on the build screen (ux_site_step): with nothing focused, it presses
+-- Upgrade. At the top level the game's step leaves it unused, so it is this card's. True: Enter came
+-- now, for the card on screen. What it does is decided at the next Begin Step (ml_ui_enter_take).
+ml_ui_enter = func(_m) {
+    if !ml_ui_enter_ok { return false }
+    let _card = ml_ui_cards[_m]
+    if _card == undefined { return false }
+    if StructGet(ml_ui_data, "mr_drawn") != _card.mrRev { return false }   -- not on screen yet
+    if ml_ui_enter_block == ml_tick { return false }
+    if ml_ui_slot(_m) < 0 { return false }           -- a popup over the screen: its Enter, even if it closes now
+    let _s = ml_api.variable_global_get("ux_site")
+    if !ml_api.is_struct(_s) { return false }
+    if StructGet(_s, "focus") != "" { return false }  -- Back / Uninstall have it
+    if StructGet(_s, "enter_up") != true {
+        if StructGet(_s, "enter_up") != 1 { return false }
+    }
+    let _key = StructGet(ml_fn, "ux_scr_key")
+    return _key("enter") == true
+}
+
+-- The Enter of the last step (card revision _rev), decided now: the screen's step, where the pointer
+-- moves, runs after this mod's Begin Step, so the pointer of Enter's own frame is known only now (the
+-- game's Enter acts in that same step, with that pointer). With the pointer on this card's Track it
+-- turns Track, as the game's Enter acts on its Track then (the pointer on this Track leaves the game's
+-- focus empty); else it presses Upgrade, if Upgrade can. When the pointer was on Track as Enter came
+-- (_was) and is not now (it left in Enter's frame, or the toggle went), Enter does neither: a purchase
+-- cannot be undone. 0: nothing, 1: Upgrade, 2: Track.
+ml_ui_enter_take = func(_m, _rev, _was) {
+    if _rev < 0 { return 0 }
+    let _card = ml_ui_cards[_m]
+    if _card == undefined { return 0 }
+    if _card.mrRev != _rev { return 0 }               -- another card since
+    if StructGet(ml_ui_data, "mr_drawn") != _rev { return 0 }
+    let _s = ml_api.variable_global_get("ux_site")
+    if !ml_api.is_struct(_s) { return 0 }
+    if StructGet(_s, "focus") != "" { return 0 }      -- the arrows moved it in that frame: the game's Enter went there
+    let _act = 1
+    if _card.mrTrackRect != undefined {
+        if StructGet(ml_ui_data, "mr_track_hover") == _rev {
+            if !ml_track_ok { return 0 }              -- the pointer on a Track that has just gone: nothing
+            _act = 2
+        }
+    }
+    if _act == 1 {
+        if _was { return 0 }
+        if !_card.mrCan { return 0 }                  -- as the game: Enter acts only when Upgrade can
+    }
+    let _snd = StructGet(ml_fn, "ux_ui_sound")
+    _snd("click")
+    return _act
+}
+
+-- Every Begin Step while the build screen is this mod's.
+ml_ui_step = func() {
+    if ml_ui_busy {
+        ml_ui_busy = false
+        ml_ui_off("the build-screen code stopped with an error")
+        return
+    }
+    ml_ui_busy = true
+    StructSet(ml_ui_data, "mr_dead", 0)
+    let _enter = ml_ui_enter_rev                      -- Enter lives one step: taken now, or gone
+    let _enter_was = ml_ui_enter_was
+    ml_ui_enter_rev = -1
+    ml_ui_enter_was = false
+    if GameIsInHub() {
+        -- Track first: turning it leaves the card's revision as it is, so a click in the same step
+        -- still finds its card. Enter in the same step is that click's.
+        let _clicked = false
+        let _treq = StructGet(ml_ui_data, "mr_track")
+        if IsNumber(_treq) {
+            if _treq >= 0 {
+                StructSet(ml_ui_data, "mr_track", -1)
+                _clicked = true
+                ml_ui_track_req(_treq)
+            }
+        }
+        -- a click: its card's revision is the one published now. One purchase a step: Enter in
+        -- the same step as a click is that click's (the next card is not on screen yet)
+        let _req = StructGet(ml_ui_data, "mr_buy")
+        if IsNumber(_req) {
+            if _req >= 0 {
+                StructSet(ml_ui_data, "mr_buy", -1)
+                _clicked = true
+                ml_ui_buy(_req)
+            }
+        }
+        if ml_ui_all {
+            ml_ui_all = false
+            ml_ui_publish_all()
+        }
+        let _root = StructGet(ml_fn, "uiLayerGetRoot")
+        if _root(ml_ui_layer) == undefined {
+            if ml_ui_was_open {
+                ml_ui_was_open = false
+                StructSet(ml_ui_data, "mr_body", 0)
+                StructSet(ml_ui_data, "mr_seen", undefined)
+                StructSet(ml_ui_data, "mr_seen_w", undefined)
+                StructSet(ml_ui_data, "mr_drawn", -1)
+                StructSet(ml_ui_data, "mr_buy", -1)
+                StructSet(ml_ui_data, "mr_track", -1)
+                StructSet(ml_ui_data, "mr_track_hover", -1)
+            }
+            ml_ui_nobody = 0
+        } else {
+            if !ml_ui_was_open {
+                ml_ui_was_open = true
+                ml_ui_next = 0
+            }
+            -- on a built slot the body is this file: if it has not run in 10 steps, it does not
+            -- compile here (a blank card), and the screen goes back to the game's
+            if ml_ui_body_missing() { ml_ui_nobody += 1 } else { ml_ui_nobody = 0 }
+            if StructGet(ml_ui_data, "mr_body") == 2 {
+                -- the file ran for another mod's build screen (the old one, without the kit): the card
+                -- stays the game's there, so [F] at the slots it is
+                ml_ui_off("the build screen is another mod's (an older base_site.ui)")
+            } else {
+                if ml_ui_nobody > 10 {
+                    ml_ui_off("ui/mr_site_built.ui did not run on the build screen (close and reopen it)")
+                } else {
+                    let _seen = StructGet(ml_ui_data, "mr_seen")
+                    if IsNumber(_seen) {
+                        if _seen >= 1 {
+                            if _seen <= 12 {
+                                if _seen == Floor(_seen) { ml_ui_open(_seen, _clicked, _enter, _enter_was) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ml_ui_busy = false
+}
+
+-- the open screen shows a built slot (base_site.ui gives it this mod's file) and the file has not run
+ml_ui_body_missing = func() {
+    if StructGet(ml_ui_data, "mr_body") != 0 { return false }
+    let _slot = StructGet(ml_ui_data, "base_slot_selected")
+    if !IsNumber(_slot) { return false }
+    if _slot < 0 { return false }
+    if _slot >= ml_api.array_length(ml_api.variable_global_get("sl_base_id")) { return false }
+    if _slot != Floor(_slot) { return false }
+    return ml_occupied(_slot)
+}
+
+-- The build screen shows module m's card (_clicked: a click, on Upgrade or Track, was taken this step;
+-- _enter: the card revision Enter came for at the last step, or -1; _was: the pointer was on its Track).
+ml_ui_open = func(_m, _clicked, _enter, _was) {
+    if ml_ui_cards[_m] != undefined {
+        if !_clicked {
+            -- a click taken now was released in Enter's frame: the click's, and Enter does nothing more
+            let _rev = ml_ui_cards[_m].mrRev
+            let _act = ml_ui_enter_take(_m, _enter, _was)
+            if _act == 1 { ml_ui_buy(_rev) }
+            if _act == 2 { ml_ui_track_req(_rev) }
+            if _act == 0 {
+                if ml_ui_enter(_m) {
+                    ml_ui_enter_rev = _rev
+                    ml_ui_enter_was = StructGet(ml_ui_data, "mr_track_hover") == _rev
+                }
+            }
+        }
+    }
+    -- laid out again now and then (have counts), and at once when the card is drawn at another width
+    let _redo = ml_tick >= ml_ui_next
+    if ml_ui_cards[_m] != undefined {
+        let _w = StructGet(ml_ui_data, "mr_seen_w")
+        if IsNumber(_w) { if _w > 0 { if ml_ui_cards[_m].mrWidth != _w { _redo = true } } }
+    }
+    if _redo {
+        ml_ui_next = ml_tick + ml_ui_frames
+        StructSet(ml_ui_data, "mr_seen", undefined)
+        ml_ui_publish(_m)
+    }
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Setup and events
+-- ---------------------------------------------------------------------------------------------
+
+-- In every room the player enters: (re)read this save's reinforcements and start.
+ml_setup = func() {
+    if ml_state == "stopped" { return false }
+    if ml_api == undefined {
+        if ml_get_api() == undefined { return false }
+        if !ml_resolve() { return false }
+        ml_log("ready")
+    }
+    ml_buy_off = false               -- a failed payment's stop ends with the room (or the save)
+    ml_load_levels()
+    let _m = 0
+    while _m < 13 {
+        ml_recipe_state[_m] = 0      -- the recipe arrays are rebuilt in every room
+        _m += 1
+    }
+    ml_shown = {}                    -- [F] rows belong to the room they were added in
+    ml_disarm()
+    ml_helper_inst = undefined       -- mod objects belong to the room too
+    ml_player = undefined
+    ml_helper_spawns = 0
+    ml_order_ok = 0                  -- the frame-order check starts over in every room
+    ml_order_bad = 0
+    ml_state = "on"
+    ml_next_refresh = 0
+    ml_next_prompts = 0
+    ml_refresh_active()
+    ml_scav_apply()
+    if ml_ui_apply() {
+        ml_ui_was_open = false
+        ml_ui_all = true              -- laid out at the next Begin Step in the hideout
+    }
+    return true
+}
+
+ml_on_enter_hub = func() { ml_setup() }
+ml_on_player_spawn = func() { ml_setup() }
+-- a module was built, upgraded or removed: look again now
+ml_on_base_changed = func(_a, _b, _c) {
+    ml_next_refresh = 0
+    ml_next_prompts = 0
+    ml_disarm()
+    ml_ui_all = true
+    if ml_ui_data != undefined {
+        StructSet(ml_ui_data, "mr_buy", -1)
+        StructSet(ml_ui_data, "mr_track", -1)
+    }
+}
+
+EventAssignFunction("enter_hub", ml_on_enter_hub)
+EventAssignFunction("player_spawn", ml_on_player_spawn)
+EventAssignFunction("base_module_built", ml_on_base_changed)
+EventAssignFunction("base_module_upgraded", ml_on_base_changed)
+EventAssignFunction("base_module_uninstalled", ml_on_base_changed)
+-- the mods are reloaded or this mod is turned off: the build screen goes back to the game's
+EventAssignFunction("mod_unload", func() {
+    ml_ui_restore()
+    ml_track_clear()
+})
+ObjectAddScript("obj_player", "step_begin_event", func(_inst) { ml_on_step_begin(_inst) })
+ObjectAddScript("obj_player", "step_normal_event", func(_inst) { ml_on_step_normal() })
+if !ObjectExists(ml_helper) {
+    ObjectCreate(ml_helper)
+    ObjectSetType(ml_helper, "obj_mod_generic")
+    ObjectAddScript(ml_helper, "step_begin_event", func(_inst) { ml_on_helper_begin() })
+    ObjectAddScript(ml_helper, "draw_normal_event", func(_inst) { })   -- drawn as nothing
+}
+

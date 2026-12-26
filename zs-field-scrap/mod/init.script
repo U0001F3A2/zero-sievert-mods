@@ -1,0 +1,1012 @@
+-- Field Scrap — ZERO Sievert 1.5.1, Mod API 5
+--
+-- Better scrapping during a raid, once the game allows it (Forge level 3): from the bag, the weapon and
+-- quick slots, and any crate, cache, body or ground bag open. Right-click an item and pick Scrap: one
+-- pick, no question. Every item the hideout can scrap gets the row: guns, parts, armor, food, meds,
+-- ammo and the materials that give scrap.
+--
+-- What the game does (read from its code, VM/data.win):
+--   * The menu has a Scrap row only in the hideout or with the Forge (base module 8) above level 2,
+--     and only on items whose scrap type is not "none" (loot_action_get_array). Mod rows are added
+--     after that check; where the game's row is there too, the menu shows one row and only this mod
+--     runs. This mod adds its rows under the same condition, so it unlocks nothing early.
+--   * In a raid scrap_get_quantity gives half the hideout amount, three quarters with the Forge at
+--     level 4; the caller clamps it to 1..999 and takes the whole stack. This mod gives that amount.
+--   * The scrap tops up part-filled stacks first (inventory_add_item), and so does this mod's. A gun's
+--     parts and loaded rounds are destroyed with it, after an "are you sure" popup.
+-- What this mod does instead, in a raid:
+--   * no popup.
+--   * gives back a gun's parts (every part on it, the default ones too) and its loaded rounds.
+--     What doesn't fit in the bag is kept by the mod and given when there is room and the inventory
+--     is closed. It belongs to the raid: kept when the raid is extracted (then given in the hideout),
+--     dropped when the raid ends any other way (death, quit, crash), as the game puts the bag back.
+--   * guns have a second row, "Scrap with parts": the gun and its parts are scrapped in one go, each
+--     part for what it gives when scrapped on its own; the rounds come back.
+--   * scrapping something in a full bag works when its own cells are enough for the scrap.
+-- In the hideout the mod's rows are removed and the game's own Scrap works as always.
+--
+-- The game's scrap functions are reached through its undocumented GML interface
+-- (__katspeak_get_gml_interface), as Quality of Life and Basement Slots do. If any of them is
+-- missing the mod scraps nothing and says why (mod_logs/field_scrap.log).
+
+FS_NAME = "Field Scrap"          -- must match meta.ini name (the game's mod registry key)
+FS_ID = "field_scrap"            -- must match meta.ini id (ModLog writes mod_logs/<id>.log)
+FS_VERSION = "v0.5.0"            -- as meta.ini says
+FS_ACTION = "Scrap"              -- the game's own row name: the two rows show as one
+FS_ALL = "Scrap with parts"      -- the second row on guns: the parts are scrapped too
+FS_ALL_MATCH = "category:weapon"
+FS_TYPES = ["weapon", "material", "armor", "food", "med", "ammo"]   -- the scrap types that get the row
+FS_TICK = 0.25                   -- seconds between ticks
+FS_DELIVER_TICKS = 4             -- leftovers are tried every second
+FS_HOVER_TICKS = 20              -- the hovered item tells where a picked item is for 5 s
+FS_PROBE = true                  -- log what the game gives and does (for the first test in game)
+FS_FORGE = 8                     -- the Forge's base module id (base_module_get_level)
+FS_FORGE_MIN = 3                 -- the level that allows scrapping in a raid (the game: above 2)
+-- places that are the player's own: a co-op guest may scrap only from these
+-- places an item is never scrapped from (the hover event's names for a trader's and the stash's items,
+-- and the trade tables)
+FS_NOT_HERE = ["trader", "stash", "buy inventory", "sell inventory"]
+FS_OWN_PLACES = ["player inventory", "quick slot 1", "quick slot 2", "quick slot 3", "quick slot 4", "quick slot 5", "quick slot 6", "weapon slot 1", "weapon slot 2", "armor slot", "headset slot", "backpack slot"]
+
+fs_api = undefined
+fs_fail = ""
+fs_tried = false
+fs_fn = {}
+fs_tick = 0
+fs_hover = undefined             -- { loot, where, tick }: the item the pointer was last over
+fs_owed = undefined              -- this save's leftovers [{ item, quantity, raid }], read once per hideout visit
+fs_registered = false
+fs_want_rows = false             -- the rows are wanted (outside the hideout); added once the game can be read
+fs_told_off = false              -- the player was told the mod is off (once per load)
+fs_rows = []                     -- the matches of this mod's Scrap rows (item ids and "category:<c>")
+fs_id_set = {}                   -- the item ids they name
+fs_cat_set = {}                  -- the categories they name
+fs_all_row = false               -- the game has the "Scrap with parts" row
+fs_timer = -1
+
+fs_needed_api = ["variable_global_get", "asset_get_index", "method", "is_method"]
+fs_needed_fns = ["scrap_get_quantity", "scrap_get_item", "item_get_scrap", "base_module_get_level"]
+fs_optional_fns = ["ui_inventory_check_weight", "ux_confirm_open", "inventory_write_to_db", "inventory_add_item"]
+
+fs_log = func(_text) {
+    ModLog(FS_VERSION + " | " + _text)
+}
+
+fs_say = func(_text) {
+    fs_log(_text)
+    CoopNotice(_text, 4)
+}
+
+-- a result: shorter, so the next prompt doesn't wait long behind it (notices queue)
+fs_tell = func(_text) {
+    fs_log(_text)
+    CoopNotice(_text, 3)
+}
+
+fs_stop = func(_why) {
+    fs_fail = _why
+    fs_log("off: " + _why)
+    return false
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The GML interface (as in Basement Slots)
+-- ---------------------------------------------------------------------------------------------
+
+fs_api_usable = func(_api) {
+    let _ok = IsStruct(_api)
+    let _i = 0
+    while ( _ok and (_i < ArrayLength(fs_needed_api)) ) {
+        if ( StructGet(_api, fs_needed_api[_i]) == undefined ) { _ok = false }
+        _i += 1
+    }
+    return _ok
+}
+
+fs_is_owner = func(_entry) {
+    let _ok = false
+    if ( IsStruct(_entry) ) {
+        let _events = StructGet(_entry, "event_functions")
+        if ( IsStruct(_events) ) {
+            _ok = (StructGet(_events, "enter_hub") == fs_on_enter_hub)
+        }
+    }
+    return _ok
+}
+
+-- This mod's own entry in the game's mod registry (global.Mods_Data): the entry under its name when
+-- enabled, else the enabled entry holding its enter_hub function.
+fs_find_owner = func(_registry) {
+    let _owner = undefined
+    if ( IsStruct(_registry) ) {
+        let _named = StructGet(_registry, FS_NAME)
+        if ( IsStruct(_named) ) {
+            if ( StructGet(_named, "enabled") == true ) { _owner = _named }
+        }
+        if ( _owner == undefined ) {
+            let _names = StructGetNames(_registry)
+            let _i = 0
+            while ( (_i < ArrayLength(_names)) and (_owner == undefined) ) {
+                let _candidate = StructGet(_registry, _names[_i])
+                if ( fs_is_owner(_candidate) ) {
+                    if ( StructGet(_candidate, "enabled") != false ) { _owner = _candidate }
+                }
+                _i += 1
+            }
+        }
+    }
+    return _owner
+}
+
+fs_get_api = func() {
+    if ( fs_api != undefined ) { return fs_api }
+    if ( StructExists(-(5), "Mods_Data") == false ) {
+        fs_stop("the game's mod registry was not found")
+        return undefined
+    }
+    if ( StructExists(-(5), "__katspeak_get_gml_interface") == false ) {
+        fs_stop("the game's GML interface was not found")
+        return undefined
+    }
+    -- ScriptGet reads the current context's scripts: point it at the globals for a moment. The
+    -- stand-in keeps this mod's id and name, which ModLog reads. The game puts the context back when
+    -- this callback returns.
+    StructSet(-(5), "__Mods_Context_Current", { scripts: -(5), mod_id: FS_ID, mod_name: FS_NAME })
+    let _registry = ScriptGet("Mods_Data")
+    let _factory = ScriptGet("__katspeak_get_gml_interface")
+    let _shared = undefined
+    if ( StructExists(-(5), "gml") ) { _shared = ScriptGet("gml") }
+    let _owner = fs_find_owner(_registry)
+    if ( _owner == undefined ) {
+        fs_stop("this mod's entry in the mod registry was not found")
+        return undefined
+    }
+    -- back to this mod's own context before calling anything
+    StructSet(-(5), "__Mods_Context_Current", _owner)
+    let _api = undefined
+    if ( fs_api_usable(_shared) ) {
+        _api = _shared
+    } else {
+        -- the factory reads two globals that this build may not define (Quality of Life does the same)
+        let _had3 = StructExists(-(5), "is_vec3")
+        let _had4 = StructExists(-(5), "is_vec4")
+        if ( _had3 == false ) { StructSet(-(5), "is_vec3", 0) }
+        if ( _had4 == false ) { StructSet(-(5), "is_vec4", 0) }
+        if ( _factory != undefined ) { _api = _factory() }
+        if ( _had3 == false ) { StructRemove(-(5), "is_vec3") }
+        if ( _had4 == false ) { StructRemove(-(5), "is_vec4") }
+    }
+    if ( fs_api_usable(_api) == false ) {
+        fs_stop("the GML interface lacks a function this mod needs")
+        return undefined
+    }
+    fs_api = _api
+    return fs_api
+}
+
+-- A game function by name: functions are kept as globals; else through the asset index.
+fs_lookup_fn = func(_name) {
+    let _f = fs_api.variable_global_get(_name)
+    if ( fs_api.is_method(_f) == false ) {
+        _f = undefined
+        let _idx = fs_api.asset_get_index(_name)
+        if ( _idx < 0 ) { _idx = fs_api.asset_get_index("gml_Script_" + _name) }
+        if ( _idx >= 0 ) { _f = fs_api.method(-(5), _idx) }
+    }
+    return _f
+}
+
+-- Find the game's scrap functions once. Must run inside a mod callback (an event or a timer).
+fs_ready = func() {
+    if ( fs_tried ) { return fs_fail == "" }
+    fs_tried = true
+    -- stays as it is if a game function throws while looking: then the mod is off, not half on
+    fs_fail = "the game's functions could not be read"
+    if ( fs_get_api() == undefined ) { return false }
+    let _i = 0
+    while ( _i < ArrayLength(fs_needed_fns) ) {
+        let _f = fs_lookup_fn(fs_needed_fns[_i])
+        if ( _f == undefined ) { return fs_stop("the game's function " + fs_needed_fns[_i] + " was not found") }
+        StructSet(fs_fn, fs_needed_fns[_i], _f)
+        _i += 1
+    }
+    _i = 0
+    while ( _i < ArrayLength(fs_optional_fns) ) {
+        let _f = fs_lookup_fn(fs_optional_fns[_i])
+        if ( _f != undefined ) { StructSet(fs_fn, fs_optional_fns[_i], _f) }
+        if ( FS_PROBE ) { fs_log("probe: " + fs_optional_fns[_i] + " found: " + String(_f != undefined)) }
+        _i += 1
+    }
+    fs_fail = ""
+    fs_log("found the game's scrap functions")
+    return true
+}
+
+-- The game allows scrapping in a raid: the Forge is at level 3 or more.
+fs_unlocked = func() {
+    let _f = StructGet(fs_fn, "base_module_get_level")
+    let _lv = _f(FS_FORGE)
+    if ( IsNumber(_lv) == false ) { return false }
+    return _lv >= FS_FORGE_MIN
+}
+
+-- What the game gives here for the whole stack (scrap_get_quantity, clamped as its caller does);
+-- 0 when it says no number.
+fs_amount = func(_loot, _type) {
+    let _f = StructGet(fs_fn, "scrap_get_quantity")
+    let _n = _f(_type, _loot)
+    if ( IsNumber(_n) == false ) { return 0 }
+    if ( FS_PROBE ) { fs_log("probe: amount " + StructGet(_loot, "item") + " (" + _type + " x" + String(StructGet(_loot, "quantity")) + "): " + String(_n)) }
+    return Clamp(_n, 1, 999)
+}
+
+-- The gun's parts and loaded rounds, as [{ item, quantity, data }]. A part's own mod data
+-- (LootSetData) is kept by the gun while attached, in mod_parts_data[slot]; the game gives it back
+-- as the part's mod_data when the part is taken off, and so does this mod.
+fs_returns = func(_loot) {
+    let _out = []
+    let _mods = StructGet(_loot, "mods")
+    let _pd = StructGet(_loot, "mod_parts_data")
+    if ( IsStruct(_mods) ) {
+        let _names = StructGetNames(_mods)
+        let _i = 0
+        while ( _i < ArrayLength(_names) ) {
+            let _p = StructGet(_mods, _names[_i])
+            if ( IsString(_p) ) {
+                if ( (_p != "no_item") and (_p != "") ) {
+                    if ( ItemExists(_p) ) {
+                        let _e = { item: _p, quantity: 1 }
+                        if ( IsStruct(_pd) ) {
+                            let _d = StructGet(_pd, _names[_i])
+                            if ( IsStruct(_d) ) { StructSet(_e, "data", _d) }
+                        }
+                        ArrayPush(_out, _e)
+                    }
+                }
+            }
+            _i += 1
+        }
+    }
+    let _aid = StructGet(_loot, "ammo_id")
+    let _aq = StructGet(_loot, "ammo_quantity")
+    if ( IsString(_aid) and IsNumber(_aq) ) {
+        if ( _aq >= 1 ) {
+            if ( ItemExists(_aid) ) { ArrayPush(_out, { item: _aid, quantity: Floor(_aq) }) }
+        }
+    }
+    return _out
+}
+
+-- Add _n of scrap item _sid to the list [{ item, n }], one entry per scrap item.
+fs_gain = func(_gains, _sid, _n) {
+    let _i = 0
+    while ( _i < ArrayLength(_gains) ) {
+        if ( _gains[_i].item == _sid ) {
+            StructSet(_gains[_i], "n", _gains[_i].n + _n)
+            return undefined
+        }
+        _i += 1
+    }
+    ArrayPush(_gains, { item: _sid, n: _n })
+    return undefined
+}
+
+-- The scrap item for scrap type _type, or undefined when it gives none.
+fs_scrap_item = func(_type) {
+    if ( IsString(_type) == false ) { return undefined }
+    if ( _type == "none" ) { return undefined }
+    let _fi = StructGet(fs_fn, "scrap_get_item")
+    let _sid = _fi(_type)
+    if ( IsString(_sid) == false ) { return undefined }
+    if ( ItemExists(_sid) == false ) { return undefined }
+    return _sid
+}
+
+-- Scrap with parts: turns the parts in _back into scrap, added to _gains, each for what it gives when
+-- scrapped on its own as it comes off the gun (fs_give: durability 100). Returns { back, parts }:
+-- what still comes back (rounds, and parts that can't be scrapped or whose own data says protected)
+-- and how many parts are scrapped.
+fs_scrap_parts = func(_back, _gains) {
+    let _r = { back: [], parts: 0 }
+    let _i = 0
+    while ( _i < ArrayLength(_back) ) {
+        let _e = _back[_i]
+        let _sid = undefined
+        let _type = undefined
+        let _safe = false
+        let _d = StructGet(_e, "data")
+        if ( IsStruct(_d) ) { _safe = (StructGet(_d, "fs_scrap_protected") == true) }
+        if ( (_safe == false) and (ItemGetCategory(_e.item) != "ammo") ) {
+            let _ft = StructGet(fs_fn, "item_get_scrap")
+            _type = _ft(_e.item)
+            _sid = fs_scrap_item(_type)
+        }
+        let _n = 0
+        if ( _sid != undefined ) {
+            _n = fs_amount({ item: _e.item, quantity: _e.quantity, durability: 100 }, _type)
+        }
+        if ( _n >= 1 ) {
+            fs_gain(_gains, _sid, _n)
+            StructSet(_r, "parts", _r.parts + _e.quantity)
+        } else {
+            ArrayPush(_r.back, _e)
+        }
+        _i += 1
+    }
+    return _r
+}
+
+-- "138 Weapon scrap and 7 Material scrap"
+fs_gains_text = func(_gains) {
+    let _t = ""
+    let _i = 0
+    while ( _i < ArrayLength(_gains) ) {
+        if ( _t != "" ) { _t = _t + " and " }
+        _t = _t + String(_gains[_i].n) + " " + ItemGetName(_gains[_i].item)
+        _i += 1
+    }
+    return _t
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Giving items, and what didn't fit
+-- ---------------------------------------------------------------------------------------------
+
+-- Top up the part-filled stacks of _id in the bag with up to _qty. Returns how many went in.
+-- The game's inventory_add_item fills them first, so it is asked for no more than they take: it never
+-- has to find a new place (and drop what doesn't fit on the ground). It reads the bag as last saved,
+-- and after inventory_write_to_db that record holds the very items on the screen.
+fs_top_up = func(_id, _qty) {
+    let _f = StructGet(fs_fn, "inventory_add_item")
+    if ( _f == undefined ) { return 0 }
+    if ( InventoryIsOpen() ) {
+        if ( StructGet(fs_fn, "inventory_write_to_db") == undefined ) { return 0 }
+        fs_save_screen()
+    }
+    let _n = Min(_qty, fs_partial_room(_id))
+    if ( _n < 1 ) { return 0 }
+    _f(_id, _n)
+    return _n
+}
+
+-- Put _qty of _id in the bag: first onto part-filled stacks, then in new ones, with _data (a struct, or
+-- undefined) as its mod data (then only in new ones); what doesn't fit is added to _left.
+fs_give = func(_id, _qty, _left, _data) {
+    let _lim = ItemGetStackLimit(_id)
+    if ( IsNumber(_lim) == false ) { _lim = 1 }
+    if ( _lim < 1 ) { _lim = 1 }
+    let _rest = _qty
+    if ( IsStruct(_data) == false ) { _rest -= fs_top_up(_id, _qty) }
+    while ( _rest > 0 ) {
+        let _c = Min(_rest, _lim)
+        let _l = { item: _id, quantity: _c, durability: 100 }
+        if ( IsStruct(_data) ) { StructSet(_l, "mod_data", _data) }
+        if ( InventoryAdd(_l) ) {
+            _rest -= _c
+        } else {
+            let _e = { item: _id, quantity: _rest }
+            if ( IsStruct(_data) ) { StructSet(_e, "data", _data) }
+            ArrayPush(_left, _e)
+            _rest = 0
+        }
+    }
+    return undefined
+}
+
+-- Leftovers made in a raid belong to it (raid: true): kept when it is extracted, dropped when it ends
+-- any other way (death, or a quit, crash or lost host, after which the game puts the bag back as it
+-- was when the raid began). Back in the hideout, a raid's entries still there are from such a raid.
+fs_owed_load = func() {
+    if ( fs_owed == undefined ) {
+        let _o = FileDataRead("owed", [])
+        if ( IsArray(_o) == false ) { _o = [] }
+        fs_owed = _o
+        if ( GameIsInHub() ) { fs_drop_raid_entries("their raid was not extracted") }
+    }
+    return fs_owed
+}
+
+fs_is_raid_entry = func(_e) {
+    let _r = false
+    if ( IsStruct(_e) ) { _r = (StructGet(_e, "raid") == true) }
+    return _r
+}
+
+fs_drop_raid_entries = func(_why) {
+    let _keep = []
+    let _gone = 0
+    let _i = 0
+    while ( _i < ArrayLength(fs_owed) ) {
+        if ( fs_is_raid_entry(fs_owed[_i]) ) { _gone += 1 } else { ArrayPush(_keep, fs_owed[_i]) }
+        _i += 1
+    }
+    if ( _gone > 0 ) {
+        fs_owed = _keep
+        FileDataWrite("owed", fs_owed)
+        fs_log("dropped " + String(_gone) + " leftover entries: " + _why)
+    }
+    return _gone
+}
+
+fs_owed_units = func(_list) {
+    let _n = 0
+    let _i = 0
+    while ( _i < ArrayLength(_list) ) {
+        let _e = _list[_i]
+        if ( IsStruct(_e) ) {
+            let _q = StructGet(_e, "quantity")
+            if ( IsNumber(_q) ) { _n += _q }
+        }
+        _i += 1
+    }
+    return _n
+}
+
+fs_owe = func(_left) {
+    fs_owed_load()
+    let _raid = (GameIsInHub() == false)
+    let _i = 0
+    while ( _i < ArrayLength(_left) ) {
+        let _e = { item: _left[_i].item, quantity: _left[_i].quantity, raid: _raid }
+        let _d = StructGet(_left[_i], "data")
+        if ( IsStruct(_d) ) { StructSet(_e, "data", _d) }
+        ArrayPush(fs_owed, _e)
+        _i += 1
+    }
+    FileDataWrite("owed", fs_owed)
+    return undefined
+}
+
+-- Try the leftovers again, only while the inventory screen is closed: then InventoryAdd writes the
+-- bag itself, so the bag and this list change together. In a raid only that raid's leftovers are
+-- given; the others wait for the hideout, so they never go into a bag the raid can still take back.
+-- An entry for an item the game doesn't have now (another mod's, turned off) waits.
+-- Returns how many units went into the bag.
+fs_deliver = func() {
+    if ( PlayerExists() == false ) { return 0 }
+    if ( InventoryIsOpen() ) { return 0 }
+    fs_owed_load()
+    let _n = ArrayLength(fs_owed)
+    if ( _n == 0 ) { return 0 }
+    let _in_raid = (GameIsInHub() == false)
+    let _before = fs_owed_units(fs_owed)
+    let _left = []
+    let _changed = false
+    let _waiting = 0
+    let _i = 0
+    while ( _i < _n ) {
+        let _e = fs_owed[_i]
+        let _id = undefined
+        let _q = undefined
+        if ( IsStruct(_e) ) {
+            _id = StructGet(_e, "item")
+            _q = StructGet(_e, "quantity")
+        }
+        let _good = false
+        if ( IsString(_id) and IsNumber(_q) ) { _good = (_q >= 1) }
+        if ( _good == false ) {
+            fs_log("dropped a bad leftover entry: " + String(_e))
+            _changed = true
+        } else {
+            let _raid = fs_is_raid_entry(_e)
+            if ( (_raid != _in_raid) or (ItemExists(_id) == false) ) {
+                ArrayPush(_left, _e)
+            } else {
+                let _rest = []
+                let _d = StructGet(_e, "data")
+                fs_give(_id, Floor(_q), _rest, _d)
+                let _j = 0
+                while ( _j < ArrayLength(_rest) ) {
+                    let _w = { item: _id, quantity: _rest[_j].quantity, raid: _raid }
+                    if ( IsStruct(_d) ) { StructSet(_w, "data", _d) }
+                    ArrayPush(_left, _w)
+                    _waiting += 1
+                    _j += 1
+                }
+            }
+        }
+        _i += 1
+    }
+    let _done = _before - fs_owed_units(_left)
+    if ( _changed or (_done != 0) ) {
+        fs_owed = _left
+        FileDataWrite("owed", fs_owed)
+    }
+    if ( _done > 0 ) {
+        fs_weight()
+        if ( _waiting == 0 ) {
+            fs_tell("Items from your scrapping are in your bag now.")
+        } else {
+            fs_tell("Some items from your scrapping are in your bag now; the rest still don't fit.")
+        }
+    }
+    return _done
+}
+
+fs_weight = func() {
+    let _f = StructGet(fs_fn, "ui_inventory_check_weight")
+    if ( _f != undefined ) { _f() }
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Scrapping
+-- ---------------------------------------------------------------------------------------------
+
+-- Where the picked item is: from the hover event when the pointer was on this very item (the game
+-- hands over the item itself: == is the same item, not an equal one), else its placement.
+fs_where = func(_loot) {
+    let _w = ""
+    if ( fs_hover != undefined ) {
+        if ( (fs_tick - fs_hover.tick) <= FS_HOVER_TICKS ) {
+            if ( fs_hover.loot == _loot ) { _w = fs_hover.where }
+        }
+    }
+    if ( _w == "" ) {
+        let _p = StructGet(_loot, "placement")
+        if ( IsString(_p) ) { _w = _p }
+    }
+    return _w
+}
+
+fs_in_list = func(_list, _w) {
+    let _in = false
+    let _i = 0
+    while ( _i < ArrayLength(_list) ) {
+        if ( _list[_i] == _w ) { _in = true }
+        _i += 1
+    }
+    return _in
+}
+
+fs_own_place = func(_w) {
+    return fs_in_list(FS_OWN_PLACES, _w)
+}
+
+-- Room in the part-filled stacks of _id in the bag and quick slots.
+fs_partial_room = func(_id) {
+    let _lim = ItemGetStackLimit(_id)
+    if ( IsNumber(_lim) == false ) { return 0 }
+    let _items = InventoryGetItems()
+    let _r = 0
+    let _i = 0
+    while ( _i < ArrayLength(_items) ) {
+        let _l = _items[_i]
+        if ( StructGet(_l, "item") == _id ) {
+            let _q = StructGet(_l, "quantity")
+            if ( IsNumber(_q) ) {
+                if ( _q < _lim ) { _r += _lim - _q }
+            }
+        }
+        _i += 1
+    }
+    return _r
+}
+
+-- The game's room check reads the bag as last saved, not the screen: save the screen first, as the
+-- game's own Scrap does (inventory_write_to_db).
+fs_save_screen = func() {
+    let _f = StructGet(fs_fn, "inventory_write_to_db")
+    if ( _f != undefined ) { _f() }
+    return undefined
+}
+
+-- There is room for the scrap in _gains once _loot is gone; "" or the first that doesn't fit. A kind that
+-- needs new stacks must fit beside what is in the bag now, or all of them in the cells _loot leaves
+-- (scrap is 1x1). Two kinds that fit only one at a time: the rest is kept for later.
+fs_no_room = func(_loot, _gains, _where) {
+    let _new = 0
+    let _small = true
+    let _bad = ""
+    let _i = 0
+    while ( _i < ArrayLength(_gains) ) {
+        let _g = _gains[_i]
+        let _lim = ItemGetStackLimit(_g.item)
+        if ( IsNumber(_lim) == false ) { _lim = 1 }
+        if ( _lim < 1 ) { _lim = 1 }
+        let _merge = 0
+        if ( StructGet(fs_fn, "inventory_add_item") != undefined ) { _merge = fs_partial_room(_g.item) }
+        let _rest = Max(0, _g.n - _merge)
+        _new += Ceil(_rest / _lim)
+        if ( fs_cells(_g.item) != 1 ) { _small = false }
+        if ( (_rest > 0) and (_bad == "") ) {
+            -- the check counts the part-filled stacks: ask for them too, so it says yes only when the
+            -- new stacks fit
+            if ( InventoryHasSpace(_g.item, _rest + fs_partial_room(_g.item)) == false ) {
+                _bad = String(_g.n) + " " + ItemGetName(_g.item)
+            }
+        }
+        _i += 1
+    }
+    if ( (_bad != "") and _small and (_where == "player inventory") and (StructGet(_loot, "placement") == "player inventory") ) {
+        if ( _new <= fs_cells(StructGet(_loot, "item")) ) { _bad = "" }
+    }
+    return _bad
+}
+
+-- The cells an item takes in the bag (0: not known)
+fs_cells = func(_id) {
+    let _s = ItemGetSize(_id)
+    if ( IsArray(_s) == false ) { return 0 }
+    if ( ArrayLength(_s) < 2 ) { return 0 }
+    return _s[0] * _s[1]
+}
+
+fs_count_text = func(_back) {
+    let _parts = 0
+    let _rounds = 0
+    let _i = 0
+    while ( _i < ArrayLength(_back) ) {
+        if ( ItemGetCategory(_back[_i].item) == "ammo" ) {
+            _rounds += _back[_i].quantity
+        } else {
+            _parts += _back[_i].quantity
+        }
+        _i += 1
+    }
+    let _t = ""
+    if ( _parts == 1 ) { _t = "1 part" }
+    if ( _parts > 1 ) { _t = String(_parts) + " parts" }
+    if ( _rounds > 0 ) {
+        if ( _t != "" ) { _t = _t + " and " }
+        _t = _t + String(_rounds) + " rounds"
+    }
+    return _t
+}
+
+-- _act is the row picked: FS_ACTION, or FS_ALL (a gun's parts are scrapped with it)
+fs_scrap = func(_loot, _act) {
+    let _item = StructGet(_loot, "item")
+    let _name = ItemGetName(_item)
+    if ( fs_ready() == false ) {
+        fs_say("Field Scrap is off: " + fs_fail + ".")
+        return undefined
+    }
+    let _where = fs_where(_loot)
+    if ( FS_PROBE ) {
+        fs_log("probe: Scrap on " + _item + " at " + _where + " (placement " + String(StructGet(_loot, "placement")) + ", fields " + String(StructGetNames(_loot)) + ", inventory open " + String(InventoryIsOpen()) + ")")
+    }
+    if ( fs_in_list(FS_NOT_HERE, _where) ) {
+        fs_say("Only items you carry or find in a raid can be scrapped: not a trader's or the stash's.")
+        return undefined
+    }
+    if ( CoopIsActive() ) {
+        let _in_box = (StructGet(_loot, "placement") == "other inventory")
+        if ( (CoopIsHost() == false) and ((fs_own_place(_where) == false) or _in_box) ) {
+            fs_say("In co-op only the host scraps items in containers: move it to your bag first.")
+            return undefined
+        }
+    }
+    let _q = StructGet(_loot, "quantity")
+    if ( IsNumber(_q) == false ) { _q = 1 }
+    -- a stack is scrapped whole, as in the hideout; the amount counts every item in it. Guns don't
+    -- stack in the game, and their parts come back per gun: a gun stack (another mod's) is refused.
+    if ( (_q != 1) and (ItemGetCategory(_item) == "weapon") ) {
+        fs_say("Scrap one gun at a time: split the stack first.")
+        return undefined
+    }
+    let _what = _name
+    if ( _q > 1 ) { _what = String(_q) + " " + _name }
+    if ( StructGet(_loot, "fs_scrap_protected") == true ) {
+        fs_say(_name + " is protected from scrapping.")
+        return undefined
+    }
+    let _ft = StructGet(fs_fn, "item_get_scrap")
+    let _type = _ft(_item)
+    if ( IsString(_type) == false ) { _type = "none" }
+    if ( _type == "none" ) {
+        fs_say(_name + " can't be scrapped.")
+        return undefined
+    }
+    let _sid = fs_scrap_item(_type)
+    if ( _sid == undefined ) {
+        fs_say(_name + " can't be scrapped: the game has no scrap item for it.")
+        return undefined
+    }
+    let _amt = fs_amount(_loot, _type)
+    if ( _amt < 1 ) {
+        fs_say(_name + " can't be scrapped: the game gives no amount for it.")
+        return undefined
+    }
+    let _back = []
+    if ( ItemGetCategory(_item) == "weapon" ) { _back = fs_returns(_loot) }
+    let _gains = []
+    fs_gain(_gains, _sid, _amt)
+    if ( _act == FS_ALL ) {
+        let _p = fs_scrap_parts(_back, _gains)
+        _back = _p.back
+        if ( _p.parts == 1 ) { _what = _what + " and its 1 part" }
+        if ( _p.parts > 1 ) { _what = _what + " and its " + String(_p.parts) + " parts" }
+    }
+    let _gtext = fs_gains_text(_gains)
+
+    fs_save_screen()
+    let _bad = fs_no_room(_loot, _gains, _where)
+    if ( _bad != "" ) {
+        fs_say("Not enough room in your bag for " + _bad + ".")
+        return undefined
+    }
+    if ( LootTake(_loot) == false ) {
+        fs_say(_name + " can't be taken from there: move it to your bag first.")
+        if ( FS_PROBE ) { fs_log("probe: LootTake refused " + _item + " at " + _where) }
+        return undefined
+    }
+    -- the gun is gone: from here on everything goes to the bag or is kept for later
+    let _left = []
+    let _i = 0
+    while ( _i < ArrayLength(_gains) ) {
+        fs_give(_gains[_i].item, _gains[_i].n, _left, undefined)
+        _i += 1
+    }
+    _i = 0
+    while ( _i < ArrayLength(_back) ) {
+        fs_give(_back[_i].item, _back[_i].quantity, _left, StructGet(_back[_i], "data"))
+        _i += 1
+    }
+    if ( ArrayLength(_left) > 0 ) { fs_owe(_left) }
+    fs_weight()
+    let _t = "Scrapped " + _what + ": +" + _gtext
+    if ( ArrayLength(_left) > 0 ) {
+        _t = _t + ". The rest comes once your bag has room (inventory closed)."
+    } else {
+        let _bt = fs_count_text(_back)
+        if ( _bt != "" ) { _t = _t + ", and its " + _bt + " back" }
+        _t = _t + "."
+    }
+    fs_tell(_t)
+    fs_log("scrapped " + _item + " x" + String(_q) + " from " + _where + " (" + _act + "): " + _gtext + ", back " + String(ArrayLength(_back)) + ", left " + String(ArrayLength(_left)))
+    return undefined
+}
+
+-- In the hideout the game's own Scrap runs: this mod's rows are taken away. Should one still be
+-- picked (a row added before the hideout), the game's own popup is opened for the item.
+fs_hub_scrap = func(_loot) {
+    fs_register(false)
+    let _open = undefined
+    if ( fs_ready() ) { _open = StructGet(fs_fn, "ux_confirm_open") }
+    if ( _open != undefined ) {
+        _open("scrap", _loot)
+    } else {
+        fs_say("In the hideout the game's own Scrap works: open the menu again.")
+    }
+    return undefined
+}
+
+-- An item_data entry's basic data, or undefined
+fs_basic = func(_e) {
+    if ( IsStruct(_e) == false ) { return undefined }
+    let _b = StructGet(_e, "basic")
+    if ( IsStruct(_b) == false ) { return undefined }
+    return _b
+}
+
+-- The rows to add, and how many items they cover. Every item the hideout can scrap (a scrap type the
+-- game knows in item_data's basic.scrap, as item_get_scrap reads it; mods' items included) gets the
+-- row: a whole category at once ("category:<c>", matched on basic.category as item_get_category
+-- reads it) when every item in it can be scrapped, else the item itself. The game's ItemActionAdd
+-- and ItemActionRemove look through every row there is on each call, and the game stops a mod's
+-- function after 1000 ms: so as few rows as this (vanilla 1.5.1: 225 rows for 636 items).
+fs_plan = func() {
+    let _out = { rows: [], items: 0 }
+    let _data = fs_api.variable_global_get("item_data")
+    if ( IsStruct(_data) == false ) { return _out }
+    let _ids = StructGetNames(_data)
+    let _cats = {}          -- category: { fsWhole: every item scrappable, fsIds: the scrappable ones }
+    let _order = []
+    let _n = 0
+    let _i = 0
+    while ( _i < ArrayLength(_ids) ) {
+        let _b = fs_basic(StructGet(_data, _ids[_i]))
+        let _ok = false
+        let _c = undefined
+        if ( _b != undefined ) {
+            let _t = StructGet(_b, "scrap")
+            if ( IsString(_t) ) { _ok = fs_in_list(FS_TYPES, _t) }
+            _c = StructGet(_b, "category")
+        }
+        if ( _ok ) { _n += 1 }
+        if ( IsString(_c) ) {
+            let _k = StructGet(_cats, _c)
+            if ( _k == undefined ) {
+                _k = { fsWhole: true, fsIds: [] }
+                StructSet(_cats, _c, _k)
+                ArrayPush(_order, _c)
+            }
+            if ( _ok ) { ArrayPush(_k.fsIds, _ids[_i]) } else { StructSet(_k, "fsWhole", false) }
+        } else {
+            if ( _ok ) { ArrayPush(_out.rows, { fsMatch: _ids[_i], fsCat: undefined }) }
+        }
+        _i += 1
+    }
+    _i = 0
+    while ( _i < ArrayLength(_order) ) {
+        let _k = StructGet(_cats, _order[_i])
+        if ( _k.fsWhole ) {
+            ArrayPush(_out.rows, { fsMatch: "category:" + _order[_i], fsCat: _order[_i] })
+        } else {
+            let _j = 0
+            while ( _j < ArrayLength(_k.fsIds) ) {
+                ArrayPush(_out.rows, { fsMatch: _k.fsIds[_j], fsCat: undefined })
+                _j += 1
+            }
+        }
+        _i += 1
+    }
+    StructSet(_out, "items", _n)
+    return _out
+}
+
+-- The game has this row of the plan already
+fs_has_row = func(_r) {
+    if ( _r.fsCat == undefined ) { return StructExists(fs_id_set, _r.fsMatch) }
+    return StructExists(fs_cat_set, _r.fsCat)
+}
+
+-- This mod's Scrap row is on the item (as the game matches the rows)
+fs_covers = func(_item) {
+    if ( StructExists(fs_id_set, _item) ) { return true }
+    let _c = ItemGetCategory(_item)
+    if ( IsString(_c) ) { return StructExists(fs_cat_set, _c) }
+    return false
+}
+
+-- A Scrap row on each scrappable item (outside the hideout, with the Forge at level 3), or none. The rows need the game's data:
+-- until it can be read they are only wanted, and the mod's clock adds them.
+fs_register = func(_on) {
+    if ( _on ) {
+        fs_want_rows = true
+        if ( fs_registered ) { return undefined }
+        if ( fs_ready() == false ) {
+            -- no rows: say why once (the game's own rows stay as they are)
+            if ( (fs_tried) and (fs_told_off == false) ) {
+                fs_told_off = true
+                fs_say("Field Scrap is off: " + fs_fail + ".")
+            }
+            return undefined
+        }
+        if ( fs_unlocked() == false ) {
+            -- as in the game: nothing to scrap with in a raid yet (asked again in the next room)
+            fs_want_rows = false
+            fs_log("the Forge is below level " + String(FS_FORGE_MIN) + ": no scrapping in raids")
+            return undefined
+        }
+        let _plan = fs_plan()
+        -- each row counts as soon as the game has it, and a try that stopped part way (an error) is
+        -- carried on from there: the rows already in the game keep answering
+        let _i = 0
+        while ( _i < ArrayLength(_plan.rows) ) {
+            let _r = _plan.rows[_i]
+            if ( fs_has_row(_r) == false ) {
+                ItemActionAdd(FS_ACTION, _r.fsMatch)
+                ArrayPush(fs_rows, _r.fsMatch)
+                if ( _r.fsCat == undefined ) { StructSet(fs_id_set, _r.fsMatch, true) } else { StructSet(fs_cat_set, _r.fsCat, true) }
+            }
+            _i += 1
+        }
+        -- one row for all guns; one that can't be scrapped (none in the game) is told so when picked
+        if ( fs_all_row == false ) {
+            ItemActionAdd(FS_ALL, FS_ALL_MATCH)
+            fs_all_row = true
+        }
+        fs_registered = true
+        fs_log("Scrap row on " + String(_plan.items) + " items (" + String(ArrayLength(fs_rows)) + " rows)")
+        if ( (ArrayLength(fs_rows) == 0) and (fs_told_off == false) ) {
+            fs_told_off = true
+            fs_say("Field Scrap is off: the game's item list could not be read.")
+        }
+    } else {
+        fs_want_rows = false
+        let _i = 0
+        while ( _i < ArrayLength(fs_rows) ) {
+            ItemActionRemove(FS_ACTION, fs_rows[_i])
+            _i += 1
+        }
+        if ( fs_all_row ) { ItemActionRemove(FS_ALL, FS_ALL_MATCH) }
+        fs_all_row = false
+        fs_rows = []
+        fs_id_set = {}
+        fs_cat_set = {}
+        fs_registered = false
+    }
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Events
+-- ---------------------------------------------------------------------------------------------
+
+fs_on_enter_hub = func() {
+    fs_owed = undefined
+    fs_start_timer()
+    fs_register(false)
+    -- read this save's leftovers now: a raid's still there are dropped before another raid can begin
+    if ( PlayerExists() ) { fs_owed_load() }
+    return undefined
+}
+
+fs_on_field = func() {
+    if ( GameIsInHub() == false ) { fs_register(true) }
+    fs_start_timer()
+    return undefined
+}
+
+fs_on_tick = func(_h) {
+    fs_tick += 1
+    if ( fs_want_rows and (fs_registered == false) ) { fs_register(true) }
+    if ( (fs_tick % FS_DELIVER_TICKS) == 0 ) { fs_deliver() }
+    return undefined
+}
+
+-- The mod's clock. An error inside a timer ends it without a word: then the clock is started again,
+-- and a hover from before is forgotten (it could never run out).
+fs_start_timer = func() {
+    if ( TimerExists(fs_timer) == false ) {
+        if ( fs_timer >= 0 ) { fs_log("the mod's timer had stopped: started again") }
+        fs_hover = undefined
+        fs_timer = TimerCreate(FS_TICK, fs_on_tick, true)
+    }
+    return undefined
+}
+
+EventAssignFunction("enter_hub", fs_on_enter_hub)
+EventAssignFunction("enter_raid", fs_on_field)
+EventAssignFunction("map_generated", func(_area, _gen, _auth) {
+    fs_on_field()
+    return undefined
+})
+
+-- this raid's leftovers are lost with it; those from before (kept at an extraction) are not
+EventAssignFunction("player_death", func() {
+    if ( PlayerExists() ) {
+        fs_owed_load()
+        fs_drop_raid_entries("lost with the raid")
+    }
+    return undefined
+})
+
+-- this raid's leftovers are kept: they are given in the hideout
+EventAssignFunction("raid_extracted", func(_player, _area) {
+    fs_owed_load()
+    let _n = 0
+    let _i = 0
+    while ( _i < ArrayLength(fs_owed) ) {
+        if ( fs_is_raid_entry(fs_owed[_i]) ) {
+            StructSet(fs_owed[_i], "raid", false)
+            _n += 1
+        }
+        _i += 1
+    }
+    if ( _n > 0 ) {
+        FileDataWrite("owed", fs_owed)
+        fs_log("kept " + String(_n) + " leftover entries: the raid was extracted")
+    }
+    return undefined
+})
+
+EventAssignFunction("inventory_item_hover", func(_loot, _where) {
+    fs_hover = { loot: _loot, where: _where, tick: fs_tick }
+    fs_start_timer()       -- an error on a tick (the rows added after a mod reload) ended the clock
+    return undefined
+})
+
+EventAssignFunction("item_action", func(_loot, _action) {
+    if ( (_action != FS_ACTION) and (_action != FS_ALL) ) { return undefined }
+    if ( IsStruct(_loot) == false ) { return undefined }
+    let _item = StructGet(_loot, "item")
+    if ( IsString(_item) == false ) { return undefined }
+    if ( ItemExists(_item) == false ) { return undefined }
+    -- another mod's "Scrap" on other items reaches every listener too: this mod answers only for the
+    -- items it gave the row (outside the hideout), or, in the hideout, for an item that row was on
+    fs_start_timer()
+    let _mine = fs_covers(_item)
+    if ( _action == FS_ALL ) { _mine = (ItemGetCategory(_item) == "weapon") }
+    if ( _mine ) {
+        if ( GameIsInHub() ) { fs_hub_scrap(_loot) } else { fs_scrap(_loot, _action) }
+    }
+    return undefined
+})
+
+fs_start_timer()
+-- the rows need the game's data, read inside a callback: the mod's clock adds them
+if ( GameIsInHub() == false ) { fs_want_rows = true }
+fs_log("loaded " + FS_VERSION)

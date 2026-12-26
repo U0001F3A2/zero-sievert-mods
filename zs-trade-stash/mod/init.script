@@ -1,0 +1,881 @@
+-- Trade From Stash, ZERO Sievert 1.5.x, Mod API 5
+--
+-- On a trade screen in the hideout, a column of buttons left of the bag shows a stash tab in the bag's
+-- place: sell from it, buy into it, then go back to the bag.
+--
+-- The items themselves are moved, never made anew. The mod API's own ways (InventoryAdd, StashSetPage)
+-- rebuild every item: they cut a container (scrap box, ammo pack) to one stack and drop what they don't
+-- know. This mod uses what the game's stash screen uses:
+--   * StashGetPage gives full copies of a tab's items; ui_convert_loot_to_element (as ui_stash_populate
+--     and InventoryAdd call it) puts such an item on the screen, at its own place;
+--   * LootTake takes an item off the screen and leaves it as it is;
+--   * db_write saves the bag and the tab, as the game's own screens do.
+--
+-- What is saved, and when. The game saves everything in the bag's grid as the bag: when the screen closes,
+-- at every deal (refused ones too), and before it uses or scraps an item. With a tab in the grid that is
+-- wrong, so:
+--   * the bag's items are set aside (tf_bag), and also written to the save (FileData "away") before
+--     anything moves;
+--   * while a tab is shown, its items and the gear the player wears carry a mark (TF_MARK) on the screen.
+--     A saved bag with marked gear was saved by the game from a shown tab; this mod saves without marks;
+--   * every frame: if the game has saved the bag, the tab and then the right bag are saved (TfFixBag);
+--   * the same when the screen has closed (TfClosed), and after a load that finds marks (TfAfterLoad).
+-- A tab can be left only while both trade tables are empty and no other window is open, so every item is
+-- always in one known place. "Collect" on a container reads the saved tabs as well as the screen, which
+-- would count the shown tab twice: it is blocked meanwhile.
+--
+-- The game functions come through its undocumented GML interface, as in Quality of Life. If one is missing,
+-- or the first try to show an item fails, the mod says so and stays off; the trade screen is then vanilla.
+
+TF_NAME = "Trade From Stash"
+TF_ID = "trade_from_stash"
+TF_VERSION = "v0.1.1"
+TF_MARK = "trade_from_stash_tab"
+TF_TRIAL = -1              -- the mark of a copy made only to try whether items can be shown
+TF_HOME = "trade_from_stash_home"   -- where in the tab an item was
+TF_GRID = "player inventory"
+TF_GEAR = ["weapon slot 1", "weapon slot 2", "armor slot", "backpack slot", "headset slot", "quick slot 1",
+           "quick slot 2", "quick slot 3", "quick slot 4", "quick slot 5", "quick slot 6"]
+-- the button column (1920 x 1080)
+TF_X1 = 40
+TF_X2 = 112
+TF_Y = 160
+TF_STEP = 50
+TF_H = 44
+
+tf_fn = undefined          -- the game's functions
+tf_class = undefined       -- class_ui_item, the way that worked
+tf_tried = false
+tf_off = ""                -- why the mod is off
+tf_told = false
+tf_page = undefined        -- the tab in the bag's grid; undefined: the bag itself
+tf_bag = []                -- the bag's items while a tab is shown
+tf_ref = undefined         -- the saved bag as this mod last left it
+tf_step = ""               -- what is being done: still set next frame = it stopped with an error
+tf_broken = false          -- something failed with a tab shown: only the bag is put right at the close
+tf_load = true             -- look for an interrupted visit first
+tf_known = []              -- the shown tab's saved rows as this mod last left them
+tf_strays = []             -- rows the game put into the shown tab's saved copy meanwhile
+tf_gear = []               -- the gear on the screen, marked while a tab is shown
+tf_token = ""              -- which visit "away" is from
+tf_visits = 0
+tf_errors = 0
+tf_block = false           -- "Collect" is blocked
+tf_db = false              -- a database is open: an error in between leaves it so
+tf_try = undefined         -- the copy TfProbe put on the screen
+
+TfLog = func(_text) { ModLog(TF_VERSION + " | " + _text) }
+
+-- "corean" is the language of the Vanilla Korean Translation Revision mod.
+TfKorean = func() { return ArrayContains(["korean", "corean"], LanguageGetCurrent()) }
+
+TfSay = func(_en, _ko) {
+    TfLog(_en)
+    if ( TfKorean() ) { CoopNotice(_ko, 4) } else { CoopNotice(_en, 4) }
+    return undefined
+}
+
+TfStop = func(_why) {
+    tf_off = _why
+    TfLog("off: " + _why)
+    return false
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The game's functions
+-- ---------------------------------------------------------------------------------------------
+
+TfOwner = func(_registry) {
+    if ( !IsStruct(_registry) ) { return undefined }
+    let _names = StructGetNames(_registry)
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        let _entry = StructGet(_registry, _names[_i])
+        _i += 1
+        if ( !IsStruct(_entry) ) { continue }
+        let _events = StructGet(_entry, "event_functions")
+        if ( !IsStruct(_events) ) { continue }
+        if ( StructGet(_events, "enter_hub") == TfEnterHub ) { return _entry }
+    }
+    return undefined
+}
+
+-- Two mods that swap the bag would save each other's tabs as the bag.
+TfRival = func(_registry) {
+    let _other = StructGet(_registry, "Sell from Stash")
+    if ( !IsStruct(_other) ) { return false }
+    return StructGet(_other, "enabled") == true
+}
+
+TfSetup = func() {
+    if ( tf_tried ) { return tf_off == "" }
+    tf_tried = true
+    tf_off = "the game's functions could not be read"
+    if ( !StructExists(-(5), "Mods_Data") ) { return TfStop("the game's mod registry was not found") }
+    if ( !StructExists(-(5), "__katspeak_get_gml_interface") ) { return TfStop("the game's GML interface was not found") }
+    -- ScriptGet reads the current context's scripts: point it at the globals for a moment. The game
+    -- puts the context back when this callback returns.
+    StructSet(-(5), "__Mods_Context_Current", { scripts : -(5), mod_id : TF_ID, mod_name : TF_NAME })
+    let _registry = ScriptGet("Mods_Data")
+    let _factory = ScriptGet("__katspeak_get_gml_interface")
+    let _owner = TfOwner(_registry)
+    if ( _owner == undefined ) { return TfStop("this mod's entry in the mod registry was not found") }
+    StructSet(-(5), "__Mods_Context_Current", _owner)
+    if ( TfRival(_registry) ) { return TfStop("Sell from Stash is enabled too: use only one of the two") }
+    -- the factory reads two globals this build may not define
+    let _had3 = StructExists(-(5), "is_vec3")
+    let _had4 = StructExists(-(5), "is_vec4")
+    if ( !_had3 ) { StructSet(-(5), "is_vec3", 0) }
+    if ( !_had4 ) { StructSet(-(5), "is_vec4", 0) }
+    let _api = undefined
+    if ( _factory != undefined ) { _api = _factory() }
+    if ( !_had3 ) { StructRemove(-(5), "is_vec3") }
+    if ( !_had4 ) { StructRemove(-(5), "is_vec4") }
+    if ( !IsStruct(_api) ) { return TfStop("the GML interface could not be made") }
+    let _needs = ["variable_global_get", "asset_get_index", "method", "is_method"]
+    let _i = 0
+    while ( _i < ArrayLength(_needs) ) {
+        if ( StructGet(_api, _needs[_i]) == undefined ) { return TfStop("the GML interface lacks " + _needs[_i]) }
+        _i += 1
+    }
+    let _out = {}
+    let _fns = ["db_open", "db_write", "db_close", "db_read_ext", "inventory_target_db", "inventory_write_to_db",
+                "ui_convert_loot_to_element", "uiLayerGetRoot", "uiFind", "ui_trader_is_open", "SnapDeepCopy",
+                "ui_inventory_check_weight", "ui_inventory_close_all", "stash_try_store", "ux_layer_live",
+                "player_init_load_items"]
+    _i = 0
+    while ( _i < ArrayLength(_fns) ) {
+        -- functions are kept as globals; else through the asset index
+        let _f = _api.variable_global_get(_fns[_i])
+        if ( !_api.is_method(_f) ) {
+            let _at = _api.asset_get_index("gml_Script_" + _fns[_i])
+            if ( _at < 0 ) { return TfStop("the game's function " + _fns[_i] + " was not found") }
+            _f = _api.method(-(5), _at)
+        }
+        StructSet(_out, _fns[_i], _f)
+        _i += 1
+    }
+    -- the item class, as a script and as a global: which of them works is tried on a copy (TfProbe)
+    let _classes = []
+    let _c = _api.asset_get_index("class_ui_item")
+    if ( !(_c < 0) ) { ArrayPush(_classes, _c) }
+    _c = _api.asset_get_index("gml_Script_class_ui_item")
+    if ( !(_c < 0) ) { ArrayPush(_classes, _c) }
+    _c = _api.variable_global_get("class_ui_item")
+    if ( _api.is_method(_c) ) { ArrayPush(_classes, _c) }
+    StructSet(_out, "classes", _classes)
+    tf_fn = _out
+    tf_off = ""
+    TfLog("ready (" + String(ArrayLength(_classes)) + " ways to the item class)")
+    return true
+}
+
+TfCall0 = func(_name) {
+    let _f = StructGet(tf_fn, _name)
+    return _f()
+}
+
+TfCopy = func(_row) {
+    let _f = StructGet(tf_fn, "SnapDeepCopy")
+    return _f(_row)
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- What is saved
+-- ---------------------------------------------------------------------------------------------
+
+TfStored = func(_db, _section) {
+    let _read = StructGet(tf_fn, "db_read_ext")
+    let _rows = _read(_db, _section, "items", [])
+    if ( !IsArray(_rows) ) { return [] }
+    return _rows
+}
+
+TfStoredBag = func() { return TfStored(TfCall0("inventory_target_db"), "Inventory") }
+
+TfSave = func(_db, _section, _rows) {
+    let _open = StructGet(tf_fn, "db_open")
+    let _write = StructGet(tf_fn, "db_write")
+    tf_db = true
+    _open(_db)
+    _write(_section, "items", _rows)
+    TfCall0("db_close")
+    tf_db = false
+    return undefined
+}
+
+TfPlace = func(_row) { return StructGet(_row, "placement") }
+
+-- The rows of a saved bag: gear and quick slots stay with the player, the rest was in the grid or on the
+-- sell table. The trader's own goods (the buy table) are neither.
+TfSplit = func(_rows) {
+    let _out = { gear : [], grid : [], sell : [] }
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        let _row = _rows[_i]
+        _i += 1
+        if ( !IsStruct(_row) ) { continue }
+        if ( !(StructGet(_row, "quantity") > 0) ) { continue }
+        if ( StructGet(_row, TF_MARK) == TF_TRIAL ) { continue }        -- a copy left by a failed try
+        let _p = TfPlace(_row)
+        if ( ArrayContains(TF_GEAR, _p) ) { ArrayPush(_out.gear, _row) }
+        if ( _p == TF_GRID ) { ArrayPush(_out.grid, _row) }
+        if ( _p == "sell inventory" ) { ArrayPush(_out.sell, _row) }
+    }
+    return _out
+}
+
+TfJoin = func(_a, _b) {
+    let _out = []
+    let _i = 0
+    while ( _i < ArrayLength(_a) ) {
+        ArrayPush(_out, _a[_i])
+        _i += 1
+    }
+    _i = 0
+    while ( _i < ArrayLength(_b) ) {
+        ArrayPush(_out, _b[_i])
+        _i += 1
+    }
+    return _out
+}
+
+-- The items among _rows that are still something (used up: quantity 0).
+TfAlive = func(_rows) {
+    let _out = []
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        if ( StructGet(_rows[_i], "quantity") > 0 ) { ArrayPush(_out, _rows[_i]) }
+        _i += 1
+    }
+    return _out
+}
+
+TfUnmark = func(_rows) {
+    let _any = false
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        let _row = _rows[_i]
+        _i += 1
+        if ( !IsStruct(_row) ) { continue }
+        if ( StructExists(_row, TF_MARK) ) {
+            StructRemove(_row, TF_MARK)
+            _any = true
+        }
+        if ( StructExists(_row, TF_HOME) ) { StructRemove(_row, TF_HOME) }
+    }
+    return _any
+}
+
+TfMarkGear = func() {
+    let _i = 0
+    while ( _i < ArrayLength(tf_gear) ) {
+        StructSet(tf_gear[_i], TF_MARK, tf_page)
+        _i += 1
+    }
+    return undefined
+}
+
+-- Copies of _rows as another place keeps them, without this mod's marks. _placement: undefined keeps it.
+TfRowsFor = func(_rows, _placement) {
+    let _out = []
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        let _c = TfCopy(_rows[_i])
+        _i += 1
+        if ( !(StructGet(_c, "quantity") > 0) ) { continue }
+        if ( _placement != undefined ) {
+            if ( TfPlace(_c) == "sell inventory" ) {
+                -- its place on the table means nothing in the tab: back to where it was
+                let _home = StructGet(_c, TF_HOME)
+                if ( IsArray(_home) ) {
+                    _c.x = _home[0]
+                    _c.y = _home[1]
+                }
+            }
+            StructSet(_c, "placement", _placement)
+        }
+        ArrayPush(_out, _c)
+    }
+    TfUnmark(_out)
+    return _out
+}
+
+TfSaveTab = func(_page, _rows) {
+    let _new = TfRowsFor(_rows, "other inventory")
+    TfSave("chest", "chest_" + String(_page), _new)
+    tf_known = TfJoin(_new, [])
+    return undefined
+}
+
+-- The saved bag: what the player wears and carries in quick slots (from _saved), and the bag's own items.
+TfSaveBag = func(_db, _saved, _bag) {
+    let _all = TfJoin(TfRowsFor(TfSplit(_saved).gear, undefined), TfRowsFor(_bag, TF_GRID))
+    TfSave(_db, "Inventory", _all)
+    -- with the screen closed the player's gear is the saved rows themselves (player_loadout_update): these are
+    -- new ones, so link it again, as the game does when the screen closes. Else a repair, a reload or wear
+    -- would go to rows that are no longer saved.
+    if ( !InventoryIsOpen() ) { TfCall0("player_init_load_items") }
+    return undefined
+}
+
+-- _saved is the screen as the game saved it, a tab in the grid: save the tab from it, then the right bag.
+-- In between, the saved bag still has marked gear, which a load puts right.
+TfSettle = func(_saved) {
+    let _parts = TfSplit(_saved)
+    tf_strays = TfJoin(tf_strays, TfStrays(tf_page))
+    TfSaveTab(tf_page, TfJoin(TfJoin(_parts.grid, _parts.sell), tf_strays))
+    TfSaveBag(TfCall0("inventory_target_db"), _saved, tf_bag)
+    tf_ref = TfStoredBag()
+    return undefined
+}
+
+-- Rows the game put into the shown tab's saved copy by itself. It goes by the tab as last saved: at the close
+-- it stores what lay on the sell table and finds no room in the grid (ui_move_inventory_element ->
+-- stash_try_store), and at any time an item that waited for its DLC (dlc_parked_step).
+TfStrays = func(_page) {
+    let _out = []
+    let _rows = TfStored("chest", "chest_" + String(_page))
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        if ( !TfHas(tf_known, _rows[_i]) ) { ArrayPush(_out, _rows[_i]) }
+        _i += 1
+    }
+    return _out
+}
+
+-- The strays are the last rows of the tab as just saved, and lie on top of other items: let the game find them
+-- a place, now that the tab is right.
+TfPlaceStrays = func(_page) {
+    let _n = ArrayLength(tf_known)
+    let _i = _n - ArrayLength(TfAlive(tf_strays))
+    tf_strays = []
+    if ( _i == _n ) { return undefined }
+    let _store = StructGet(tf_fn, "stash_try_store")
+    let _moved = []
+    while ( _i < _n ) {
+        if ( _store(TfCopy(tf_known[_i])) ) { ArrayPush(_moved, tf_known[_i]) }
+        _i += 1
+    }
+    if ( ArrayLength(_moved) == 0 ) { return undefined }
+    let _rows = TfStored("chest", "chest_" + String(_page))
+    let _keep = []
+    _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        if ( !TfHas(_moved, _rows[_i]) ) { ArrayPush(_keep, _rows[_i]) }
+        _i += 1
+    }
+    TfSave("chest", "chest_" + String(_page), _keep)
+    return undefined
+}
+
+TfSaveBoth = func() {
+    TfCall0("inventory_write_to_db")
+    TfSettle(TfStoredBag())
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- What is on the screen
+-- ---------------------------------------------------------------------------------------------
+
+TfGrid = func() {
+    let _all = InventoryGetItems()
+    let _out = []
+    let _i = 0
+    while ( _i < ArrayLength(_all) ) {
+        if ( TfPlace(_all[_i]) == TF_GRID ) { ArrayPush(_out, _all[_i]) }
+        _i += 1
+    }
+    return _out
+}
+
+TfHas = func(_list, _row) {
+    let _i = 0
+    while ( _i < ArrayLength(_list) ) {
+        if ( _list[_i] == _row ) { return true }
+        _i += 1
+    }
+    return false
+}
+
+TfPut = func(_row) {
+    let _root = StructGet(tf_fn, "uiLayerGetRoot")
+    let _put = StructGet(tf_fn, "ui_convert_loot_to_element")
+    _put(_row, tf_class, TF_GRID, _root("inventory layer"))
+    return undefined
+}
+
+-- Take everything off the grid. False when something stays.
+TfClear = func() {
+    let _rows = TfGrid()
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        LootTake(_rows[_i])
+        _i += 1
+    }
+    return ArrayLength(TfGrid()) == 0
+}
+
+-- Put _rows on the empty grid. False when one of them isn't there afterwards.
+TfFill = func(_all) {
+    let _rows = TfAlive(_all)
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        TfPut(_rows[_i])
+        _i += 1
+    }
+    let _there = TfGrid()
+    if ( ArrayLength(_there) != ArrayLength(_rows) ) { return false }
+    _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        if ( !TfHas(_there, _rows[_i]) ) { return false }
+        _i += 1
+    }
+    return true
+}
+
+TfTableCount = func(_name) {
+    let _root = StructGet(tf_fn, "uiLayerGetRoot")
+    let _find = StructGet(tf_fn, "uiFind")
+    let _table = _find(_root("inventory layer"), _name)
+    if ( !IsStruct(_table) ) { return -1 }
+    let _items = StructGet(_table, "__children")
+    if ( !IsArray(_items) ) { return -1 }
+    return ArrayLength(_items)
+}
+
+-- Find the way to the item class that works, on a copy, while the bag is untouched. An error in a try ends
+-- the frame: tf_step then says which one it was, and the next frame goes on with the one after it.
+TfProbe = func(_row) {
+    if ( tf_class != undefined ) { return true }
+    let _classes = StructGet(tf_fn, "classes")
+    while ( ArrayLength(_classes) > 0 ) {
+        let _copy = TfCopy(_row)
+        StructSet(_copy, "placement", TF_GRID)
+        StructSet(_copy, TF_MARK, TF_TRIAL)
+        tf_try = _copy
+        tf_class = _classes[0]
+        ArrayDelete(_classes, 0, 1)
+        tf_step = "probe"
+        TfPut(_copy)
+        let _ok = TfHas(TfGrid(), _copy)
+        if ( _ok ) { _ok = LootTake(_copy) }
+        tf_step = ""
+        if ( !TfHas(TfGrid(), _copy) ) { tf_try = undefined }
+        if ( _ok and !TfHas(TfGrid(), _copy) ) {
+            TfLog("items can be shown (" + String(ArrayLength(_classes)) + " other ways left)")
+            return true
+        }
+        tf_class = undefined
+    }
+    return TfStop("the game did not let the mod show an item")
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Changing between the bag and the tabs
+-- ---------------------------------------------------------------------------------------------
+
+TfBlock = func(_on) {
+    if ( _on == tf_block ) { return undefined }
+    tf_block = _on
+    if ( _on ) { ItemActionAdd("Collect", "category:container") } else { ItemActionRemove("Collect", "category:container") }
+    return undefined
+}
+
+-- Something went wrong while changing: what is on the screen can't be trusted, what is saved can. Close the
+-- screen, so that nothing more is traded; TfClosed then puts the bag back.
+TfFail = func(_what) {
+    tf_step = ""
+    tf_broken = true
+    TfStop(_what)
+    -- also for a load, should the game end before the screen has closed
+    let _away = FileDataRead("away")
+    if ( IsStruct(_away) ) {
+        StructSet(_away, "broken", true)
+        FileDataWrite("away", _away)
+    }
+    TfSay("Trade From Stash stopped. Your bag and stash are as last saved.", "Trade From Stash가 중단됐습니다. 가방과 보관함은 마지막으로 저장된 상태입니다.")
+    if ( InventoryIsOpen() ) { TfCall0("ui_inventory_close_all") }
+    return undefined
+}
+
+TfAway = func(_page, _bag) {
+    FileDataWrite("away", { page : _page, bag : TfRowsFor(_bag, TF_GRID), token : tf_token })
+    return undefined
+}
+
+TfCanChange = func() {
+    if ( ItemDragGet() != undefined ) { return false }
+    let _sell = TfTableCount("sell inventory")
+    let _buy = TfTableCount("buy inventory")
+    if ( (_sell < 0) or (_buy < 0) ) {
+        TfStop("the trade tables were not found")
+        return false
+    }
+    if ( (_sell + _buy) > 0 ) {
+        TfSay("Finish the deal or clear both tables first.", "먼저 거래를 끝내거나 양쪽 거래 칸을 비우세요.")
+        return false
+    }
+    return true
+}
+
+-- Back to the bag.
+TfShowBag = func() {
+    if ( !TfCanChange() ) { return undefined }
+    tf_step = "bag"
+    TfSaveBoth()
+    TfPlaceStrays(tf_page)
+    if ( !TfClear() ) { return TfFail("the tab could not be taken off the screen") }
+    if ( !TfFill(tf_bag) ) { return TfFail("the bag could not be shown again") }
+    TfUnmark(tf_gear)
+    TfLeave()
+    TfCall0("ui_inventory_check_weight")
+    tf_step = ""
+    return undefined
+}
+
+-- No tab is shown any more, and what is saved is right.
+TfLeave = func() {
+    tf_page = undefined
+    tf_bag = []
+    tf_gear = []
+    tf_known = []
+    tf_strays = []
+    tf_ref = undefined
+    tf_errors = 0
+    TfBlock(false)
+    FileDataDelete("away")
+    return undefined
+}
+
+-- The bag was still being taken off the screen: what came off goes back, and nothing has happened.
+TfUndo = func() {
+    tf_step = "undo"
+    TfUnmark(tf_gear)
+    let _left = TfGrid()
+    let _i = 0
+    while ( _i < ArrayLength(tf_bag) ) {
+        if ( !TfHas(_left, tf_bag[_i]) ) { TfPut(tf_bag[_i]) }
+        _i += 1
+    }
+    TfLeave()
+    tf_step = ""
+    return undefined
+}
+
+-- A tab's items: full copies, marked while they are in the bag's grid.
+TfTabRows = func(_page) {
+    let _rows = StashGetPage(_page)
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        StructSet(_rows[_i], "placement", TF_GRID)
+        StructSet(_rows[_i], TF_MARK, _page)
+        StructSet(_rows[_i], TF_HOME, [_rows[_i].x, _rows[_i].y])
+        _i += 1
+    }
+    return _rows
+}
+
+TfShowTab = func(_page) {
+    if ( !TfCanChange() ) { return undefined }
+    let _own = TfGrid()
+    let _rows = TfTabRows(_page)
+    let _try = undefined
+    if ( ArrayLength(_rows) > 0 ) { _try = _rows[0] } else if ( ArrayLength(_own) > 0 ) { _try = _own[0] }
+    if ( _try != undefined ) { if ( !TfProbe(_try) ) { return undefined } }
+    if ( tf_page == undefined ) {
+        tf_visits += 1
+        tf_token = String(tf_visits) + "/" + String(Irandom(1000000000))
+        TfUnmark(_own)
+        tf_bag = _own
+        tf_step = "tab"
+        TfCall0("inventory_write_to_db")
+        -- the saved rows are the items on the screen themselves: keep the gear to mark it, save copies
+        let _saved = TfStoredBag()
+        tf_gear = TfSplit(_saved).gear
+        if ( ArrayLength(tf_gear) == 0 ) {
+            -- nothing to carry the mark that tells a shown tab from the bag in the save
+            tf_bag = []
+            tf_step = ""
+            TfSay("Equip something first: with no gear at all your stash can't be shown here safely.", "먼저 장비를 하나 이상 착용하세요. 장비가 없으면 여기서 보관함을 안전하게 열 수 없습니다.")
+            return undefined
+        }
+        TfUnmark(tf_gear)
+        TfSaveBag(TfCall0("inventory_target_db"), _saved, _own)
+        tf_ref = TfStoredBag()
+        TfAway(_page, _own)
+        if ( !TfClear() ) {
+            TfUndo()
+            TfStop("the bag could not be taken off the screen")
+            return undefined
+        }
+    } else {
+        tf_step = "switch"
+        TfSaveBoth()
+        TfPlaceStrays(tf_page)
+        _rows = TfTabRows(_page)         -- the game may just have put a stray there
+        TfAway(_page, tf_bag)
+        if ( !TfClear() ) { return TfFail("the tab could not be taken off the screen") }
+    }
+    tf_page = _page
+    tf_known = TfJoin(TfStored("chest", "chest_" + String(_page)), [])
+    TfMarkGear()
+    TfBlock(true)
+    if ( !TfFill(_rows) ) { return TfFail("the tab could not be shown") }
+    TfCall0("ui_inventory_check_weight")
+    tf_step = ""
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Every frame
+-- ---------------------------------------------------------------------------------------------
+
+-- The game saved the screen as the bag (a deal, a refused deal, an item used): save the tab and the bag.
+TfFixBag = func() {
+    if ( tf_broken ) { return undefined }
+    let _saved = TfStoredBag()
+    if ( _saved == tf_ref ) { return undefined }
+    tf_step = "fix"
+    -- the game may have saved in the middle of something (taking a stack out of a container): save the screen
+    -- as it is now
+    if ( InventoryIsOpen() ) { TfCall0("inventory_write_to_db") }
+    TfSettle(TfStoredBag())
+    tf_step = ""
+    tf_errors = 0
+    return undefined
+}
+
+-- The screen has closed with a tab in the grid. The game has saved the grid as the bag. When a co-op raid
+-- began at once, it has copied that bag into the raid's: that one is put right too.
+TfClosed = func() {
+    let _target = TfCall0("inventory_target_db")
+    let _saved = TfStored("pre_raid", "Inventory")
+    let _page = tf_page
+    if ( tf_broken ) {
+        TfLog("closed after a failure: the tab stays as it was saved")
+    } else {
+        let _parts = TfSplit(_saved)
+        tf_strays = TfJoin(tf_strays, TfStrays(_page))
+        TfSaveTab(_page, TfJoin(TfJoin(_parts.grid, _parts.sell), tf_strays))
+    }
+    TfSaveBag("pre_raid", _saved, tf_bag)
+    if ( _target != "pre_raid" ) { TfSaveBag(_target, TfStored(_target, "Inventory"), tf_bag) }
+    if ( !tf_broken ) { TfPlaceStrays(_page) }
+    -- and what it stored in other tabs lost its mark
+    let _i = 0
+    while ( _i < StashPageCount() ) {
+        let _rows = TfStored("chest", "chest_" + String(_i))
+        if ( TfUnmark(_rows) ) { TfSave("chest", "chest_" + String(_i), TfJoin(_rows, [])) }
+        _i += 1
+    }
+    TfLeave()
+    tf_broken = false
+    if ( _target == "pre_raid" ) { TfCall0("ui_inventory_check_weight") }
+    return undefined
+}
+
+-- A copy from a failed try got into the saved bag: take it out.
+TfDropTrial = func() {
+    let _saved = TfStoredBag()
+    let _i = 0
+    let _found = false
+    while ( _i < ArrayLength(_saved) ) {
+        if ( IsStruct(_saved[_i]) ) { if ( StructGet(_saved[_i], TF_MARK) == TF_TRIAL ) { _found = true } }
+        _i += 1
+    }
+    if ( !_found ) { return undefined }
+    TfSaveBag(TfCall0("inventory_target_db"), _saved, TfSplit(_saved).grid)
+    return undefined
+}
+
+-- After a load: was the game closed after it had saved a shown tab as the bag? Marked gear or items say so.
+-- Otherwise the saved bag is the player's own, and an old record is only removed.
+TfAfterLoad = func() {
+    let _away = FileDataRead("away")
+    if ( _away == undefined ) { return undefined }
+    let _good = IsStruct(_away)
+    if ( _good ) { _good = IsArray(StructGet(_away, "bag")) and IsNumber(StructGet(_away, "page")) }
+    if ( _good ) {
+        let _saved = TfStoredBag()
+        let _parts = TfSplit(_saved)
+        let _grid = TfJoin(_parts.grid, _parts.sell)
+        let _all = TfJoin(_grid, _parts.gear)
+        let _marked = 0
+        let _i = 0
+        while ( _i < ArrayLength(_all) ) {
+            if ( StructExists(_all[_i], TF_MARK) ) { _marked += 1 }
+            _i += 1
+        }
+        if ( _marked > 0 ) {
+            if ( StructGet(_away, "broken") != true ) { TfSaveTab(_away.page, _grid) }
+            TfSaveBag(TfCall0("inventory_target_db"), _saved, _away.bag)
+            TfLog("the game was closed while tab " + String(_away.page + 1) + " was shown: bag and stash put right")
+        }
+    }
+    TfLeave()
+    return undefined
+}
+
+TfButton = func(_n, _label, _mx, _my, _lit) {
+    let _y1 = TF_Y + (_n * TF_STEP)
+    let _y2 = _y1 + TF_H
+    let _over = (_mx >= TF_X1) and (_mx <= TF_X2) and (_my >= _y1) and (_my <= _y2)
+    let _back = "#2A2622"
+    let _text = "#ECE6D8"
+    if ( _over ) { _back = "#4A4238" }
+    if ( _lit ) {
+        _back = "#E5B030"
+        _text = "#1A1A1A"
+    }
+    DrawRectangle(TF_X1, _y1, TF_X2, _y2, _back, 0.96)
+    DrawRectangle(TF_X1, _y1, TF_X2, _y2, "#141312", 1, true)
+    DrawText((TF_X1 + TF_X2) / 2, (_y1 + _y2) / 2, _label, _text, 1, 1, fa_center, fa_middle)
+    return _over
+}
+
+TfEnterHub = func() {
+    -- a visit that is still open here was ended by a load: the save tells how it stands
+    tf_page = undefined
+    tf_bag = []
+    tf_gear = []
+    tf_known = []
+    tf_strays = []
+    tf_ref = undefined
+    tf_try = undefined
+    tf_step = ""
+    tf_errors = 0
+    tf_broken = false
+    tf_load = true
+    tf_told = false
+    return undefined
+}
+EventAssignFunction("enter_hub", TfEnterHub)
+
+EventAssignFunction("trade_completed", func() {
+    if ( tf_page == undefined ) { return undefined }
+    TfFixBag()
+    return undefined
+})
+
+-- The mods are reloaded or this one is turned off: leave nothing half done.
+EventAssignFunction("mod_unload", func() {
+    if ( tf_page == undefined ) { return undefined }
+    if ( InventoryIsOpen() ) { TfCall0("ui_inventory_close_all") }
+    if ( tf_page != undefined ) { TfClosed() }
+    return undefined
+})
+
+EventAssignFunction("item_action", func(_loot, _action) {
+    if ( (_action != "Collect") or (tf_page == undefined) ) { return undefined }
+    TfSay("Collect works with your bag or at the stash, not while a tab is shown here.", "여기서 보관함 탭을 보는 동안에는 모으기를 쓸 수 없습니다.")
+    return undefined
+})
+
+-- What an error left behind, one frame later.
+TfAfterError = func() {
+    let _was = tf_step
+    tf_step = ""
+    if ( tf_db ) {
+        tf_db = false
+        TfCall0("db_close")
+    }
+    if ( _was == "probe" ) {
+        tf_class = undefined
+        TfLog("one way to show an item failed: trying the next")
+        return undefined
+    }
+    if ( _was == "fix" ) {
+        -- the screen itself is right: only the saving failed. Again this frame, a few times.
+        tf_errors += 1
+        TfLog("saving failed (" + String(tf_errors) + "), trying again")
+        if ( (tf_errors > 5) and InventoryIsOpen() ) {
+            TfStop("saving failed too often")
+            TfCall0("ui_inventory_close_all")
+        }
+        return undefined
+    }
+    if ( tf_page != undefined ) { return TfFail("an error came up while changing (" + _was + ")") }
+    if ( _was == "undo" ) {
+        -- even that failed: the bag is saved from what is known of it when the screen closes
+        tf_page = 0
+        return TfFail("an error came up while changing (" + _was + ")")
+    }
+    if ( InventoryIsOpen() ) {
+        TfUndo()
+        TfStop("an error came up while changing (" + _was + ")")
+    }
+    return undefined
+}
+
+-- The visit that is open is the one this save knows of (not another save, loaded since).
+TfThisSave = func() {
+    let _away = FileDataRead("away")
+    if ( !IsStruct(_away) ) { return false }
+    return StructGet(_away, "token") == tf_token
+}
+
+EventAssignFunction("draw_gui", func() {
+    if ( !PlayerExists() ) { return undefined }
+    if ( tf_fn != undefined ) {
+        if ( tf_step != "" ) { TfAfterError() }
+        if ( (tf_page != undefined) and !InventoryIsOpen() ) {
+            -- before anything else, in the raid too: a co-op raid can begin in the same step
+            if ( TfThisSave() or tf_broken ) { TfClosed() } else { tf_page = undefined }
+        }
+    }
+    if ( !GameIsInHub() ) { return undefined }
+    if ( !TfSetup() and (tf_fn == undefined) ) {
+        if ( !tf_told and InventoryIsOpen() ) {
+            tf_told = true
+            TfSay("Trade From Stash is off: " + tf_off + ".", "Trade From Stash가 꺼져 있습니다: " + tf_off)
+        }
+        return undefined
+    }
+    if ( !InventoryIsOpen() ) {
+        if ( tf_try != undefined ) {
+            tf_try = undefined
+            TfDropTrial()
+        }
+        if ( tf_load ) {
+            tf_load = false
+            TfDropTrial()
+            TfAfterLoad()
+        }
+        return undefined
+    }
+    if ( tf_try != undefined ) {
+        LootTake(tf_try)
+        if ( !TfHas(TfGrid(), tf_try) ) { tf_try = undefined }
+    }
+    if ( tf_page != undefined ) { TfFixBag() }
+    if ( tf_off != "" ) { return undefined }
+    if ( tf_load or StashIsOpen() ) { return undefined }
+    if ( !TfCall0("ui_trader_is_open") ) { return undefined }
+    let _mx = MouseGuiX()
+    let _my = MouseGuiY()
+    let _pick = undefined
+    let _bag_label = "Bag"
+    if ( TfKorean() ) { _bag_label = "가방" }
+    if ( TfButton(0, _bag_label, _mx, _my, tf_page == undefined) ) { _pick = -1 }
+    let _i = 0
+    while ( _i < StashPageCount() ) {
+        if ( TfButton(_i + 1, String(_i + 1), _mx, _my, tf_page == _i) ) { _pick = _i }
+        _i += 1
+    }
+    if ( _pick == undefined ) { return undefined }
+    -- a menu or a question is open over the screen: its answer is for what is shown now
+    let _live = StructGet(tf_fn, "ux_layer_live")
+    if ( !_live("inventory layer") ) { return undefined }
+    MouseOverModUi(true)
+    if ( !MouseCheckButtonPressed(mb_left) ) { return undefined }
+    if ( _pick == -1 ) {
+        if ( tf_page != undefined ) { TfShowBag() }
+        return undefined
+    }
+    if ( _pick != tf_page ) { TfShowTab(_pick) }
+    return undefined
+})
+
+TfLog("loaded")

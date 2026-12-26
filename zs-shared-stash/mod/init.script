@@ -1,0 +1,3423 @@
+-- Shared Stash (Co-op) -- init.script
+--
+-- A stash of 5 pages (8 x 11 cells) that every player of a co-op squad shares.
+--
+-- * The stash is a ledger kept by the HOST, in the host's save (FileData "ledger"). Solo play is
+--   a session of one, so in solo you use your own. Every change is one host call ("op"); the
+--   host publishes the pages in co-op shared state and every machine (host too) draws from it.
+-- * A player's bag can only be changed by that player's own game. A deposit takes the item
+--   (LootTake) and writes it to this player's journal (FileData "journal") in the same step,
+--   then asks the host. A withdrawal is held by the host, added to the bag here, then settled.
+--   Every op has an id made when it is created, so a retry after a lost answer is never applied
+--   twice. See DESIGN.md (protocol v2).
+-- * In the hideout only, on the inventory screens (stash, trader, plain bag). The game's own
+--   crafting, building and trading read only the bag and the personal stash: take items out
+--   first (one click, or "Take tracked").
+--
+-- Everything lives in this one file: callbacks only see mod variables, and whether those are
+-- shared between script files is not documented.
+
+if ( ModApiGetVersion() < 5 ) {
+    ShowMessage("Shared Stash (Co-op) needs ZERO Sievert Mod API 5 or newer.")
+    return undefined
+}
+
+-- ---------------------------------------------------------------- settings
+SS_ID = "shared_stash_coop"          -- = meta.ini id (namespace of the call and the state keys)
+SS_PAGES = 5
+SS_COLS = 8
+SS_ROWS = 11
+SS_RECEIPTS = 64                     -- answers the host remembers per player (for retries)
+SS_CLIENT_RECEIPTS = 32              -- settled withdrawals a player remembers (for "sync")
+SS_JOURNAL_MAX = 64                  -- transfers that may wait at once for one host's stash
+SS_JOURNAL_TOTAL = 256               -- ... and for all of them together
+SS_CLIENTS_MAX = 16                  -- players whose answers a host keeps (the most recent ones)
+SS_SENDS_PER_TICK = 10               -- calls a guest makes per half second (the host answers 30 a second)
+-- the game's screens (ZS_vanilla/ui): the widest item tooltip (tooltip_item.ui: 600 with a stat
+-- block, 700 while comparing; placed right of its item), and the bag's grid (inventory_exec_shared.ui)
+SS_TIP_W = 700
+SS_BAG_X = 132
+SS_LOOT_MAX = 2500                   -- characters of an item as JSON (a call is at most 8 KB)
+SS_ITEM_ID_MAX = 64                  -- longest item id kept (vanilla ids are at most 42); keeps a
+                                     -- full stash's shared state far below the 64 KB a mod gets
+SS_ACTION = "shared_stash_coop.put"  -- right-click menu entry (label in lang/english.csv)
+SS_LOG = true                        -- one line per transfer in mod_logs/shared_stash_coop.log
+
+-- ---------------------------------------------------------------- state (mod variables)
+ss_ready = false             -- this save's client data is loaded
+ss_client = undefined        -- { cid, rc : [ { t, u, q, lid } ] }
+ss_journal = []              -- [ { o, lid, k, st, a } ]
+ss_led = undefined           -- this machine's own ledger (answers calls when it hosts / solo)
+ss_own_lid = ""
+ss_dirty_pages = [false, false, false, false, false]
+ss_boot = ""                 -- id of the last meta this game shared (new for every full share)
+ss_share_failed = false
+ss_retry_pages = false       -- a page could not be shared: the timer tries again
+ss_need_confirm = false      -- after a host change: no stash is used until the new host names its own
+ss_host_b = ""               -- the meta id the current host said it shares (answer to "who")
+ss_confirm_tried = ""        -- the meta id shown when "who" was last asked
+ss_host_gen = 0              -- counts host changes: an answer from before one is not used
+ss_who_gen = 0
+ss_down_b = ""               -- the shared stash shown at the last press (the one that began a drag)
+SS_HK_NONE = "------------"  -- "host account unknown" in meta, as wide as a known one
+ss_sends = 0
+ss_need_publish = false
+ss_id_count = 0
+
+ss_busy = false              -- a call is out
+ss_busy_o = ""
+ss_busy_ticks = 0
+ss_wait = 0                  -- timer ticks before the next try
+ss_backoff = 1
+ss_sync_lid = ""             -- host ledger we have synced with since the last change of session
+ss_sync_try = ""
+ss_in_pump = false
+ss_tick = 0
+ss_auto_wait = {}            -- item -> ss_tick before which it is left alone (just delivered, bag full)
+ss_auto_floor = {}           -- item -> { h, t }: held just after an add, until ss_tick t (counts may lag)
+ss_auto_turn = 0             -- where the next look starts in the list of items (each gets a turn)
+ss_timer = undefined
+ss_ret_left = 0
+ss_lock_was = false           -- another mod's window held the input on the last frame of the screen
+
+ss_view = [[], [], [], [], []]
+ss_view_ok = false
+ss_view_dirty = true         -- read the whole view again (session or save changed)
+ss_view_stale = true         -- some shared state changed: read what changed
+ss_page_stale = [true, true, true, true, true]
+ss_meta = undefined
+
+ss_vis = false
+ss_frame = 0
+ss_screen_stash = false
+ss_open_stash = false
+ss_open_other = false
+ss_page = 0
+ss_hover_frame = -100        -- last frame the pointer was over one of the game's items
+ss_hover_r = -1              -- ... and that item's right edge, when known (the bag)
+ss_prev_rheld = false
+ss_anchor_x = 1208
+ss_anchor_y = 224
+ss_anchor_ttl = 0
+ss_c = 64
+ss_gx = 1208
+ss_gy = 224
+ss_gw = 512
+ss_gh = 704
+ss_px1 = 1204
+ss_py1 = 164
+ss_px2 = 1724
+ss_py2 = 932
+ss_hx = 1212
+ss_hy = 172
+ss_tx1 = 1752
+ss_ty1 = 932
+ss_tx2 = 1816
+ss_ty2 = 984
+ss_vx1 = 1752
+ss_vy1 = 148
+ss_vx2 = 1816
+ss_vy2 = 928
+ss_cache_dirty = true
+ss_prev_held = false
+ss_down_in = false
+ss_down_x = 0
+ss_down_y = 0
+ss_down_btn = ""
+ss_press_u = -1
+ss_grab_cx = 0
+ss_grab_cy = 0
+ss_mydrag = false
+ss_gdrag_on = false
+ss_gdrag_from_panel = false
+ss_gdrag_keep = 0
+ss_spage = -1                -- the stash page the screen shows (stash_page_draw), -1 = not known
+ss_spage_ttl = 0             -- frames that page number stays good
+ss_hover_stash = -100        -- last frame the pointer was over a personal-stash item
+ss_oldkey_scan = true        -- look for v1.2.0's key in the bag once in the hideout
+ss_shown_open = false        -- the panel was shown in the last frame (over an empty stash page)
+ss_sort_x1 = 1680            -- the stash's own Sort button (ZS_vanilla/ui/inventory_stash.ui), left uncovered
+ss_sort_y1 = 160
+ss_sort_x2 = 1720
+ss_sort_y2 = 200
+ss_hole_x1 = 1676            -- the panel's unpainted corner around Sort: x from here to the panel's right
+ss_hole_y2 = 204             -- edge, y from the panel's top to here (not drawn, not ours)
+SS_PROBE = true              -- log what the game does with a press on the panel (in-game check)
+SS_OLD_KEY = "shared_stash_coop_key"  -- the key item of the v1.2.0 test build (no longer used)
+SS_VERSION = "v1.4.0"                 -- as meta.ini says; written in the log when the mod loads
+ss_probe_drag = false        -- a drag of the game's, begun on the panel, is being logged
+ss_tip_e = undefined
+ss_msg = ""
+ss_msg_t = 0
+ss_font_s = undefined
+ss_font_m = undefined
+ss_spr_btn = undefined
+ss_spr_dark = undefined
+ss_spr_tab = undefined
+
+-- ---------------------------------------------------------------- small helpers
+SsLog = func(_text) {
+    if ( SS_LOG ) { ModLog("[shared stash] " + _text) }
+    return undefined
+}
+
+SsIn = func(_x, _y, _x1, _y1, _x2, _y2) {
+    return (_x >= _x1) and (_x < _x2) and (_y >= _y1) and (_y < _y2)
+}
+
+SsInt = func(_v, _def) {
+    if ( IsNumber(_v) ) { return Floor(_v) }
+    return _def
+}
+
+SsQty = func(_loot) {
+    if ( IsStruct(_loot) == false ) { return 1 }
+    let _q = StructGet(_loot, "quantity")
+    if ( IsNumber(_q) == false ) { return 1 }
+    if ( _q < 1 ) { return 1 }
+    return Floor(_q)
+}
+
+-- Every key but "placement" (as Sell from Stash does): a gun's parts, its ammo and mod data
+-- have undocumented field names, so nothing is picked by name.
+SsClone = func(_loot) {
+    let _copy = {}
+    let _names = StructGetNames(_loot)
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        let _k = _names[_i]
+        if ( _k != "placement" ) {
+            StructSet(_copy, _k, StructGet(_loot, _k))
+        }
+        _i += 1
+    }
+    return _copy
+}
+
+-- A deep copy that is sure to travel: undefined when the value can't be written as JSON.
+SsDeep = func(_v) {
+    let _t = JsonStringify(_v, false)
+    if ( _t == "" ) { return undefined }
+    return JsonParse(_t)
+}
+
+SsWithout = func(_arr, _idx) {
+    let _out = []
+    let _i = 0
+    while ( _i < ArrayLength(_arr) ) {
+        if ( _i != _idx ) { ArrayPush(_out, _arr[_i]) }
+        _i += 1
+    }
+    return _out
+}
+
+SsNewId = func(_prefix) {
+    ss_id_count += 1
+    let _seed = String(Irandom(999999999)) + ":" + String(Irandom(999999999)) + ":" + String(ss_id_count)
+    _seed = _seed + ":" + String(ss_frame) + ":" + String(ss_tick) + ":" + String(TimeGetHour()) + ":" + String(TimeGetDay())
+    if ( ss_client != undefined ) { _seed = _seed + ":" + StructGet(ss_client, "cid") }
+    if ( CoopIsActive() ) { _seed = _seed + ":" + String(CoopGetPlayerSteamId(CoopGetLocalSlot())) }
+    return _prefix + StringCopy(StringSha1(_seed), 1, 20)
+}
+
+SsCanUseData = func() {
+    if ( GameIsInHub() ) { return true }
+    if ( GameIsInRaid() ) { return true }
+    return PlayerExists()
+}
+
+SsHolder = func(_e) {
+    let _h = StructGet(_e, "hc")
+    if ( IsString(_h) ) { return _h }
+    return ""
+}
+
+SsItemOk = func(_item) {
+    if ( IsString(_item) == false ) { return false }
+    return ItemExists(_item)
+}
+
+SsStackLimit = func(_item) {
+    if ( SsItemOk(_item) == false ) { return 1 }
+    let _l = ItemGetStackLimit(_item)
+    if ( IsNumber(_l) == false ) { return 1 }
+    if ( _l < 1 ) { return 1 }
+    return Floor(_l)
+}
+
+SsItemName = func(_item) {
+    if ( SsItemOk(_item) ) { return ItemGetName(_item) }
+    return String(_item) + " (unknown item)"
+}
+
+SsSay = func(_text) {
+    SsLog(_text)
+    if ( ss_vis and SsIsOpen() ) {
+        ss_msg = _text
+        ss_msg_t = 240
+    } else {
+        CoopNotice(_text, 3)
+    }
+    return undefined
+}
+
+SsRecalcWeight = func() {
+    -- the bag's weight is not always redrawn after scripted adds (Sell from Stash does this too)
+    if ( PlayerExists() ) {
+        PlayerAddModifier("ss_weigh", "carry_weight", 0)
+        PlayerRemoveModifier("ss_weigh")
+    }
+    return undefined
+}
+
+-- ---------------------------------------------------------------- this player's data (FileData)
+-- There is no event for leaving a save, and timers pause in menus: so before anything is sent or
+-- written, the save that is loaded is checked to be the one that was read (by this player's id,
+-- kept in the save). Another save: everything read from the old one is dropped first.
+SsForgetSave = func() {
+    if ( ss_ready or (ss_led != undefined) ) { SsLog("another save (or none) is loaded: cached data dropped") }
+    ss_ready = false
+    ss_client = undefined
+    ss_journal = []
+    ss_led = undefined
+    ss_own_lid = ""
+    ss_sync_lid = ""
+    ss_view_dirty = true
+    ss_open_stash = false
+    ss_open_other = false
+    SsAutoReset()
+    return undefined
+}
+
+-- The supply guards are about this player's bag: they belong to one save (kept across sessions).
+SsAutoReset = func() {
+    ss_auto_wait = {}
+    ss_auto_floor = {}
+    return undefined
+}
+
+SsSameSave = func() {
+    if ( ss_client == undefined ) { return false }
+    if ( SsCanUseData() == false ) { return false }
+    let _c = FileDataRead("client", undefined)
+    if ( IsStruct(_c) == false ) { return false }
+    return StructGet(_c, "cid") == ss_client.cid
+}
+
+SsLoadClient = func() {
+    if ( ss_ready ) {
+        if ( SsSameSave() ) { return true }
+        SsForgetSave()
+    }
+    if ( SsCanUseData() == false ) { return false }
+    let _c = FileDataRead("client", undefined)
+    let _ok = false
+    if ( IsStruct(_c) ) {
+        if ( IsString(StructGet(_c, "cid")) ) { _ok = true }
+    }
+    if ( _ok == false ) {
+        _c = { cid : SsNewId("c"), rc : [] }
+        FileDataWrite("client", _c)
+    }
+    if ( IsArray(StructGet(_c, "rc")) == false ) { _c.rc = [] }
+    ss_client = _c
+    let _j = FileDataRead("journal", [])
+    if ( IsArray(_j) == false ) { _j = [] }
+    let _clean = []
+    let _gone = 0
+    let _i = 0
+    while ( _i < ArrayLength(_j) ) {
+        if ( IsStruct(_j[_i]) ) {
+            -- a tracked withdrawal not marked sent: this save may be older than the send (a crash),
+            -- so the host may hold an item for it. Dropped before the first sync, which lets that
+            -- hold go; the supply asks again for what is still needed.
+            if ( SsUnsentTracked(_j[_i]) ) { _gone += 1 } else { ArrayPush(_clean, _j[_i]) }
+        }
+        _i += 1
+    }
+    ss_journal = _clean
+    ss_ready = true
+    if ( _gone > 0 ) { SsSaveJournal() }
+    ss_cache_dirty = true
+    SsLog("player " + _c.cid + ": " + String(ArrayLength(ss_journal)) + " transfers pending")
+    return true
+}
+
+SsSaveJournal = func() {
+    if ( ss_ready == false ) { return undefined }
+    FileDataWrite("journal", ss_journal)
+    FileDataWrite("client", ss_client)
+    ss_cache_dirty = true
+    return undefined
+}
+
+SsFindRecord = func(_o) {
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        if ( ss_journal[_i].o == _o ) { return ss_journal[_i] }
+        _i += 1
+    }
+    return undefined
+}
+
+SsDropRecord = func(_r) {
+    let _out = []
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        if ( ss_journal[_i] != _r ) { ArrayPush(_out, ss_journal[_i]) }
+        _i += 1
+    }
+    ss_journal = _out
+    SsSaveJournal()
+    return undefined
+}
+
+SsQueueRecord = func(_lid, _k, _a) {
+    let _r = { o : SsNewId("o"), lid : _lid, hk : SsMetaHk(), k : _k, st : "send", a : _a }
+    ArrayPush(ss_journal, _r)
+    SsSaveJournal()
+    return _r
+}
+
+-- The shown stash's host account (hashed Steam ID), "" when unknown (solo play, LAN).
+SsMetaHk = func() { return SsHkOf(ss_meta) }
+
+SsHkOf = func(_m) {
+    if ( IsStruct(_m) == false ) { return "" }
+    let _h = StructGet(_m, "hk")
+    if ( IsString(_h) == false ) { return "" }
+    if ( _h == SS_HK_NONE ) { return "" }
+    return _h
+}
+
+-- Is a journal record for the stash shown now? The ledger id says which stash, and the host's
+-- account (when the record knows it) says whose: a copy of a save has the same ledger id.
+SsRecFor = func(_r, _lid) {
+    if ( _r.lid != _lid ) { return false }
+    let _h = StructGet(_r, "hk")
+    if ( IsString(_h) == false ) { return true }
+    if ( _h == "" ) { return true }
+    return _h == SsMetaHk()
+}
+
+-- Room for one more transfer for this host's stash? (Transfers waiting for another host never
+-- block this one's.)
+-- How many more transfers may wait for this host's stash.
+SsJournalRoomLeft = func(_lid) {
+    let _n = 0
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        if ( SsRecFor(ss_journal[_i], _lid) ) { _n += 1 }
+        _i += 1
+    }
+    return Max(0, Min(SS_JOURNAL_MAX - _n, SS_JOURNAL_TOTAL - ArrayLength(ss_journal)))
+}
+
+-- Units of an item out of the bag but still the player's: deposits to this stash not answered
+-- yet, and refused ones on their way back (any stash). They count as held, or they would be asked
+-- for twice. (A deposit waiting for another host is not counted: that host may never come back.)
+SsOutQty = func(_item, _lid) {
+    let _n = 0
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        if ( _r.k == "put" ) {
+            let _l = StructGet(_r.a, "loot")
+            if ( IsStruct(_l) ) {
+                if ( StructGet(_l, "item") == _item ) {
+                    if ( (_r.st == "ret") or SsRecFor(_r, _lid) ) { _n += SsQty(_l) }
+                }
+            }
+        }
+        _i += 1
+    }
+    return _n
+}
+
+-- How many of an item the player holds (bag + personal stash). Just after the mod added some, at
+-- least that many for 2 s: the docs don't say whether counts catch up with InventoryAdd at once.
+SsHaveOf = func(_item) {
+    let _h = InventoryAndStashItemCount(_item)
+    let _f = StructGet(ss_auto_floor, _item)
+    if ( IsStruct(_f) ) {
+        if ( ss_tick < _f.t ) { _h = Max(_h, _f.h) }
+    }
+    return _h
+}
+
+SsNoteAdded = func(_item, _before, _added) {
+    if ( _added > 0 ) { StructSet(ss_auto_floor, _item, { h : _before + _added, t : ss_tick + 5 }) }
+    return undefined
+}
+
+-- A tracked withdrawal never sent: the host never saw it, so nothing is held for it.
+SsUnsentTracked = func(_r) {
+    if ( _r.k != "take" ) { return false }
+    if ( StructGet(_r, "x") == true ) { return false }
+    return IsString(StructGet(_r.a, "it"))
+}
+
+-- A tracked withdrawal about to be sent the first time: still needed, and room in the bag? One
+-- call is out at a time, so the ones before it were answered and delivered by now. If not, it
+-- and the item's other unsent ones are dropped (and with no room the item waits 10 s).
+SsStillWanted = func(_r) {
+    if ( SsUnsentTracked(_r) == false ) { return true }
+    let _it = StructGet(_r.a, "it")
+    let _tk = StructGet(_r.a, "tk")
+    if ( IsString(_tk) == false ) { _tk = "" }
+    let _ok = true
+    if ( Floor(SsTrackedNeed(_it, _tk) - SsHaveOf(_it) - SsOutQty(_it, _r.lid)) <= 0 ) {
+        _ok = false
+    } else if ( InventoryHasSpace(_it, 1) == false ) {
+        StructSet(ss_auto_wait, _it, ss_tick + 21)
+        _ok = false
+    }
+    if ( _ok == false ) { SsDropUnsent(_r.lid, _it) }
+    return _ok
+}
+
+-- Drop tracked withdrawals never sent: those for another stash than _lid (its host may never come
+-- back, and they would fill the journal), and on _lid those for _item ("" = none). Returns how many.
+SsDropUnsent = func(_lid, _item) {
+    let _out = []
+    let _n = 0
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        let _drop = false
+        if ( SsUnsentTracked(_r) ) {
+            if ( SsRecFor(_r, _lid) == false ) {
+                _drop = true
+            } else if ( (_item != "") and (StructGet(_r.a, "it") == _item) ) {
+                _drop = true
+            }
+        }
+        if ( _drop ) { _n += 1 } else { ArrayPush(_out, _r) }
+        _i += 1
+    }
+    if ( _n > 0 ) {
+        ss_journal = _out
+        SsSaveJournal()
+        SsLog("dropped " + String(_n) + " tracked withdrawal(s) not sent")
+    }
+    return _n
+}
+
+SsJournalRoom = func(_lid) {
+    if ( ArrayLength(ss_journal) >= SS_JOURNAL_TOTAL ) { return false }
+    let _n = 0
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        if ( SsRecFor(ss_journal[_i], _lid) ) { _n += 1 }
+        _i += 1
+    }
+    return _n < SS_JOURNAL_MAX
+}
+
+-- A transfer for this item already waits (on this host's stash)?
+SsPendingFor = func(_u, _lid) {
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        if ( SsRecFor(_r, _lid) and (_r.k != "put") ) {
+            if ( StructGet(_r.a, "u") == _u ) { return true }
+        }
+        _i += 1
+    }
+    return false
+}
+
+SsAddReceipt = func(_lid, _t, _u, _q) {
+    let _rc = ss_client.rc
+    ArrayPush(_rc, { lid : _lid, t : _t, u : _u, q : _q })
+    if ( ArrayLength(_rc) > SS_CLIENT_RECEIPTS ) { ss_client.rc = SsWithout(_rc, 0) }
+    return undefined
+}
+
+-- A filled container (scrap box, ammo pack, ...). InventoryAdd cuts what it holds to one stack of that
+-- item, so a filled one is never put in, and one already in the shared stash is never handed out.
+SsFilled = func(_loot) {
+    let _n = StructGet(_loot, "container_amount")
+    if ( IsNumber(_n) == false ) { return false }
+    return _n > 0
+}
+
+-- Another mod's window holds the player's input (PlayerSetInputLocked): the mouse is that window's.
+-- The game keeps the count of holds in global.mods_api5_ui_state; this mod takes none itself.
+SsOtherWindow = func() {
+    if ( StructExists(-(5), "mods_api5_ui_state") == false ) { return false }
+    let _u = StructGet(-(5), "mods_api5_ui_state")
+    if ( IsStruct(_u) == false ) { return false }
+    let _n = StructGet(_u, "lock_count")
+    if ( IsNumber(_n) == false ) { return false }
+    return _n > 0
+}
+
+-- Add an item to the bag in stacks no bigger than the stack limit read NOW (InventoryAdd cuts a
+-- bigger stack down without saying so), at most _max of it (undefined = all). Returns how many went in.
+SsAddChunks = func(_loot, _max) {
+    if ( SsFilled(_loot) ) { return 0 }
+    let _qty = SsQty(_loot)
+    if ( IsNumber(_max) ) { _qty = Min(_qty, Max(0, Floor(_max))) }
+    let _added = 0
+    let _go = true
+    while ( _go and (_added < _qty) ) {
+        let _n = Min(SsStackLimit(StructGet(_loot, "item")), _qty - _added)
+        let _c = SsClone(_loot)
+        StructSet(_c, "quantity", _n)
+        if ( InventoryAdd(_c) ) {
+            _added += _n
+        } else {
+            _go = false
+        }
+    }
+    return _added
+}
+
+-- Items the host refused go back to the bag (hideout only); what doesn't fit waits.
+SsGiveBacks = func() {
+    if ( ss_ready == false ) { return undefined }
+    if ( GameIsInHub() == false ) { return undefined }
+    if ( PlayerExists() == false ) { return undefined }
+    let _out = []
+    let _changed = false
+    let _left = 0
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        let _keep = true
+        if ( _r.st == "ret" ) {
+            let _loot = StructGet(_r.a, "loot")
+            if ( IsStruct(_loot) ) {
+                let _q = SsQty(_loot)
+                let _li = StructGet(_loot, "item")
+                let _before = SsHaveOf(_li)
+                let _n = SsAddChunks(_loot, undefined)
+                SsNoteAdded(_li, _before, _n)
+                if ( _n >= _q ) {
+                    _keep = false
+                    _changed = true
+                    SsLog("gave back " + String(_n) + " x " + String(StructGet(_loot, "item")))
+                } else {
+                    if ( _n > 0 ) {
+                        StructSet(_loot, "quantity", _q - _n)
+                        _changed = true
+                    }
+                    _left += 1
+                }
+            } else {
+                _left += 1
+            }
+        }
+        if ( _keep ) { ArrayPush(_out, _r) }
+        _i += 1
+    }
+    if ( _changed ) {
+        ss_journal = _out
+        SsSaveJournal()
+        SsRecalcWeight()
+    }
+    ss_ret_left = _left
+    return undefined
+}
+
+-- ---------------------------------------------------------------- the host's ledger
+SsLoadLedger = func() {
+    if ( SsLoadClient() == false ) { return false }
+    if ( ss_led != undefined ) { return true }
+    let _l = FileDataRead("ledger", undefined)
+    let _ok = false
+    if ( IsStruct(_l) ) {
+        if ( IsString(StructGet(_l, "lid")) ) { _ok = true }
+    }
+    if ( _ok == false ) {
+        _l = { v : 1, lid : SsNewId("L"), next : 1, pages : [], cl : {} }
+        SsLog("new shared stash " + _l.lid)
+    }
+    if ( IsNumber(StructGet(_l, "next")) == false ) { _l.next = 1 }
+    if ( IsStruct(StructGet(_l, "cl")) == false ) { _l.cl = {} }
+    let _pages = StructGet(_l, "pages")
+    if ( IsArray(_pages) == false ) {
+        _pages = []
+        _l.pages = _pages
+    }
+    while ( ArrayLength(_pages) < SS_PAGES ) { ArrayPush(_pages, []) }
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        if ( IsArray(_pages[_p]) == false ) { _pages[_p] = [] }
+        let _es = _pages[_p]
+        let _i = 0
+        while ( _i < ArrayLength(_es) ) {
+            let _u = StructGet(_es[_i], "u")
+            if ( IsNumber(_u) ) {
+                if ( _u >= _l.next ) { _l.next = _u + 1 }
+            }
+            _i += 1
+        }
+        _p += 1
+    }
+    ss_led = _l
+    ss_own_lid = _l.lid
+    ss_need_publish = true
+    FileDataWrite("ledger", _l)
+    return true
+}
+
+SsSaveLedger = func() {
+    FileDataWrite("ledger", ss_led)
+    return undefined
+}
+
+SsFindEntry = func(_u) {
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _es = ss_led.pages[_p]
+        let _i = 0
+        while ( _i < ArrayLength(_es) ) {
+            if ( StructGet(_es[_i], "u") == _u ) { return [_p, _i] }
+            _i += 1
+        }
+        _p += 1
+    }
+    return undefined
+}
+
+SsLedFits = func(_p, _x, _y, _w, _h, _skip) {
+    if ( (_x < 0) or (_y < 0) ) { return false }
+    if ( (_x + _w > SS_COLS) or (_y + _h > SS_ROWS) ) { return false }
+    let _es = ss_led.pages[_p]
+    let _i = 0
+    while ( _i < ArrayLength(_es) ) {
+        let _e = _es[_i]
+        if ( _e.u != _skip ) {
+            if ( (_x < _e.x + _e.w) and (_e.x < _x + _w) and (_y < _e.y + _e.h) and (_e.y < _y + _h) ) {
+                return false
+            }
+        }
+        _i += 1
+    }
+    return true
+}
+
+-- Which cells of a page are taken: one flag per cell, built once per search, so finding room
+-- costs cells x item size instead of places x items.
+SsOccNew = func() {
+    let _occ = []
+    let _i = 0
+    while ( _i < SS_COLS * SS_ROWS ) {
+        ArrayPush(_occ, false)
+        _i += 1
+    }
+    return _occ
+}
+
+SsOccMark = func(_occ, _x, _y, _w, _h) {
+    let _yy = Max(0, _y)
+    while ( (_yy < _y + _h) and (_yy < SS_ROWS) ) {
+        let _xx = Max(0, _x)
+        while ( (_xx < _x + _w) and (_xx < SS_COLS) ) {
+            _occ[_yy * SS_COLS + _xx] = true
+            _xx += 1
+        }
+        _yy += 1
+    }
+    return undefined
+}
+
+SsOccLed = func(_p, _skip) {
+    let _occ = SsOccNew()
+    let _es = ss_led.pages[_p]
+    let _i = 0
+    while ( _i < ArrayLength(_es) ) {
+        let _e = _es[_i]
+        if ( _e.u != _skip ) { SsOccMark(_occ, _e.x, _e.y, _e.w, _e.h) }
+        _i += 1
+    }
+    return _occ
+}
+
+SsOccView = func(_p, _skip) {
+    let _occ = SsOccNew()
+    let _v = ss_view[_p]
+    let _i = 0
+    while ( _i < ArrayLength(_v) ) {
+        let _e = _v[_i]
+        if ( _e[0] != _skip ) { SsOccMark(_occ, _e[4], _e[5], _e[6], _e[7]) }
+        _i += 1
+    }
+    return _occ
+}
+
+SsOccFits = func(_occ, _x, _y, _w, _h) {
+    if ( (_x < 0) or (_y < 0) or (_x + _w > SS_COLS) or (_y + _h > SS_ROWS) ) { return false }
+    let _yy = _y
+    while ( _yy < _y + _h ) {
+        let _xx = _x
+        while ( _xx < _x + _w ) {
+            if ( _occ[_yy * SS_COLS + _xx] ) { return false }
+            _xx += 1
+        }
+        _yy += 1
+    }
+    return true
+}
+
+SsOccFree = func(_occ, _w, _h) {
+    let _y = 0
+    while ( _y + _h <= SS_ROWS ) {
+        let _x = 0
+        while ( _x + _w <= SS_COLS ) {
+            if ( SsOccFits(_occ, _x, _y, _w, _h) ) { return [_x, _y] }
+            _x += 1
+        }
+        _y += 1
+    }
+    return undefined
+}
+
+-- Cells left on a page: a page with less room than the item is skipped without a search.
+SsLedRoom = func(_p, _skip) {
+    let _used = 0
+    let _es = ss_led.pages[_p]
+    let _i = 0
+    while ( _i < ArrayLength(_es) ) {
+        if ( _es[_i].u != _skip ) { _used += _es[_i].w * _es[_i].h }
+        _i += 1
+    }
+    return SS_COLS * SS_ROWS - _used
+}
+
+SsLedFree = func(_p, _w, _h, _skip) {
+    if ( SsLedRoom(_p, _skip) < _w * _h ) { return undefined }
+    return SsOccFree(SsOccLed(_p, _skip), _w, _h)
+}
+
+-- (x, y) on page p if free; else the first free place on p; else on any other page.
+SsLedPlace = func(_p, _x, _y, _w, _h) {
+    if ( SsLedFits(_p, _x, _y, _w, _h, -1) ) { return [_p, _x, _y] }
+    let _f = SsLedFree(_p, _w, _h, -1)
+    if ( _f != undefined ) { return [_p, _f[0], _f[1]] }
+    let _q = 0
+    while ( _q < SS_PAGES ) {
+        if ( _q != _p ) {
+            _f = SsLedFree(_q, _w, _h, -1)
+            if ( _f != undefined ) { return [_q, _f[0], _f[1]] }
+        }
+        _q += 1
+    }
+    return undefined
+}
+
+-- Settle a held entry: q taken by its holder (0 = nothing went into the bag).
+SsSettle = func(_p, _i, _e, _q) {
+    let _qty = SsQty(_e.loot)
+    let _pages = ss_led.pages
+    if ( _q >= _qty ) {
+        _pages[_p] = SsWithout(_pages[_p], _i)
+    } else {
+        if ( _q > 0 ) { StructSet(_e.loot, "quantity", _qty - _q) }
+        _e.hc = ""
+        _e.ht = ""
+        _e.hs = ""
+    }
+    ss_dirty_pages[_p] = true
+    return undefined
+}
+
+SsFail = func(_why) { return { ok : false, fatal : true, why : _why } }
+SsRetry = func(_why) { return { ok : false, retry : true, why : _why } }
+
+-- What an op asks for. A known op id whose signature differs is a new op (ids are random,
+-- but a player's save can roll back), so it is applied instead of answered from memory.
+SsSig = func(_k, _a) {
+    if ( _k == "put" ) {
+        let _l = StructGet(_a, "loot")
+        let _it = "?"
+        let _q = 1
+        if ( IsStruct(_l) ) {
+            _it = String(StructGet(_l, "item"))
+            _q = SsQty(_l)
+        }
+        return "put|" + _it + "|" + String(_q) + "|" + String(StructGet(_a, "page")) + "|" + String(StructGet(_a, "x")) + "|" + String(StructGet(_a, "y"))
+    }
+    if ( _k == "done" ) {
+        return "done|" + String(StructGet(_a, "u")) + "|" + String(StructGet(_a, "t")) + "|" + String(StructGet(_a, "q"))
+    }
+    if ( _k == "move" ) {
+        return "move|" + String(StructGet(_a, "u")) + "|" + String(StructGet(_a, "page")) + "|" + String(StructGet(_a, "x")) + "|" + String(StructGet(_a, "y"))
+    }
+    return String(_k) + "|" + String(StructGet(_a, "u"))
+}
+
+-- The host keeps the last answers it gave each player ({ at, r: [{ o, g, r, s, h, a }] }), so a
+-- retried op gets the same answer and is never applied twice. s = the caller's account, h = the
+-- host's (hashed, "" when unknown). A player sends one op at a time to a host account from one
+-- account of its own, so a new op from the same player id, s and h means the earlier answers to
+-- that stream arrived (a = true); a copy of this save run by another host account is another
+-- stream. Only
+-- answers that arrived are ever dropped: beyond the last SS_RECEIPTS per player, and all of them
+-- for players beyond the SS_CLIENTS_MAX that used the stash most recently.
+SsReceipts = func(_cid) {
+    let _c = StructGet(ss_led.cl, _cid)
+    if ( IsStruct(_c) ) {
+        if ( IsArray(StructGet(_c, "r")) ) { return _c.r }
+    }
+    return []
+}
+
+-- The answers to keep: every one not known to have arrived, and the newest _max in all.
+SsTrim = func(_rcs, _max) {
+    let _open = 0
+    let _i = 0
+    while ( _i < ArrayLength(_rcs) ) {
+        if ( StructGet(_rcs[_i], "a") != true ) { _open += 1 }
+        _i += 1
+    }
+    let _drop = ArrayLength(_rcs) - _open - Max(0, _max - _open)
+    let _out = []
+    _i = 0
+    while ( _i < ArrayLength(_rcs) ) {
+        if ( (StructGet(_rcs[_i], "a") == true) and (_drop > 0) ) {
+            _drop -= 1
+        } else {
+            ArrayPush(_out, _rcs[_i])
+        }
+        _i += 1
+    }
+    return _out
+}
+
+SsReceiptAdd = func(_cid, _o, _g, _r, _sid) {
+    ss_led.clock = SsInt(StructGet(ss_led, "clock"), 0) + 1
+    let _h = SsSidOf(CoopGetLocalSlot())
+    let _rcs = SsReceipts(_cid)
+    let _i = 0
+    while ( _i < ArrayLength(_rcs) ) {
+        if ( (StructGet(_rcs[_i], "s") == _sid) and (StructGet(_rcs[_i], "h") == _h) ) { _rcs[_i].a = true }
+        _i += 1
+    }
+    ArrayPush(_rcs, { o : _o, g : _g, r : _r, s : _sid, h : _h, a : false })
+    StructSet(ss_led.cl, _cid, { at : ss_led.clock, r : SsTrim(_rcs, SS_RECEIPTS) })
+    -- players with answers that arrived: beyond the most recent SS_CLIENTS_MAX, drop those
+    let _names = StructGetNames(ss_led.cl)
+    let _with = 0
+    let _old = ""
+    let _oldat = 0
+    _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        let _rs = SsReceipts(_names[_i])
+        if ( ArrayLength(SsTrim(_rs, 0)) < ArrayLength(_rs) ) {
+            _with += 1
+            let _at = SsInt(StructGet(StructGet(ss_led.cl, _names[_i]), "at"), 0)
+            if ( (_old == "") or (_at < _oldat) ) {
+                _old = _names[_i]
+                _oldat = _at
+            }
+        }
+        _i += 1
+    }
+    if ( _with > SS_CLIENTS_MAX ) {
+        let _left = SsTrim(SsReceipts(_old), 0)
+        if ( ArrayLength(_left) == 0 ) {
+            StructRemove(ss_led.cl, _old)
+        } else {
+            StructSet(ss_led.cl, _old, { at : _oldat, r : _left })
+        }
+    }
+    return undefined
+}
+
+-- The caller's Steam account (hashed), as the host stamped it: "" when unknown (solo, LAN). An
+-- item held for one player can't be settled or released by another account using a copy of that
+-- player's save.
+SsSidOf = func(_slot) {
+    if ( CoopIsActive() == false ) { return "" }
+    if ( IsNumber(_slot) == false ) { return "" }
+    let _s = CoopGetPlayerSteamId(_slot)
+    if ( IsString(_s) == false ) { return "" }
+    if ( _s == "" ) { return "" }
+    return StringCopy(StringSha1("shared_stash_coop:" + _s), 1, 12)
+}
+
+SsSidOk = func(_e, _sid) {
+    let _hs = StructGet(_e, "hs")
+    if ( IsString(_hs) == false ) { return true }
+    if ( _hs == "" ) { return true }
+    return _hs == _sid
+}
+
+-- Shares one page at once. false: the game refused it (the mod's 64 KB of shared state is full);
+-- the page stays marked to be shared again.
+SsSharePage = func(_p) {
+    ss_dirty_pages[_p] = true
+    if ( CoopIsHost() == false ) { return true }
+    if ( CoopStateSet("p" + String(_p), SsPageView(_p)) ) {
+        ss_dirty_pages[_p] = false
+        return true
+    }
+    return false
+}
+
+-- ---------------------------------------------------------------- stacking deposits
+-- A deposit first tops up the stash's stacks of the same item (up to the host's stack limit),
+-- as the game's Store All does, so an item keeps to a stack or two instead of one entry per
+-- deposit. The stack it was dropped on comes first, then its page, then the other pages.
+-- A stack being taken is left alone: its holder settles it by what it holds.
+-- Two stacks join only when they are alike in all but these keys, which say where an item lies
+-- and whether it was looked at: durability, mod data and fields this mod can't name must be
+-- equal, so a unit never changes by joining (the game would let the stack joined keep its own).
+SS_STACK_LOOSE = ["quantity", "x", "y", "rotation", "seen", "created_from_player", "placement", "page", "min_level"]
+
+SsLooseKey = func(_k) {
+    let _i = 0
+    while ( _i < ArrayLength(SS_STACK_LOOSE) ) {
+        if ( SS_STACK_LOOSE[_i] == _k ) { return true }
+        _i += 1
+    }
+    return false
+}
+
+-- every key of _a that counts is in _b with the same value
+SsAlikeIn = func(_a, _b) {
+    let _names = StructGetNames(_a)
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        let _k = _names[_i]
+        if ( SsLooseKey(_k) == false ) {
+            if ( StructExists(_b, _k) == false ) { return false }
+            if ( JsonStringify([StructGet(_a, _k)], false) != JsonStringify([StructGet(_b, _k)], false) ) { return false }
+        }
+        _i += 1
+    }
+    return true
+}
+
+SsAlike = func(_a, _b) {
+    if ( SsAlikeIn(_a, _b) == false ) { return false }
+    return SsAlikeIn(_b, _a)
+}
+
+-- add [entry, page, its quantity as stored, new quantity, units added] when the entry can take some
+SsStackOnto = func(_st, _pg, _e, _copy, _lim, _count) {
+    if ( _st.left <= 0 ) { return undefined }
+    if ( SsHolder(_e) != "" ) { return undefined }
+    if ( StructGet(_e.loot, "item") != StructGet(_copy, "item") ) { return undefined }
+    let _j = 0
+    while ( _j < ArrayLength(_st.plan) ) {
+        if ( _st.plan[_j][0].u == _e.u ) { return undefined }
+        _j += 1
+    }
+    let _raw = StructGet(_e.loot, "quantity")
+    if ( IsNumber(_raw) == false ) { return undefined }
+    let _q = SsQty(_e.loot)
+    if ( _q >= _lim ) { return undefined }
+    if ( SsAlike(_e.loot, _copy) == false ) {
+        if ( _count ) { _st.apart = _st.apart + 1 }
+        return undefined
+    }
+    let _add = Min(_st.left, _lim - _q)
+    -- a stack that would be too big to send is not grown (measured as stored, as take does)
+    StructSet(_e.loot, "quantity", _q + _add)
+    let _len = StringLength(JsonStringify(_e.loot, false))
+    StructSet(_e.loot, "quantity", _raw)
+    if ( _len > SS_LOOT_MAX ) { return undefined }
+    ArrayPush(_st.plan, [_e, _pg, _raw, _q + _add, _add])
+    _st.left = _st.left - _add
+    return undefined
+}
+
+SsStackPage = func(_st, _pg, _copy, _lim) {
+    let _es = ss_led.pages[_pg]
+    let _i = 0
+    while ( _i < ArrayLength(_es) ) {
+        SsStackOnto(_st, _pg, _es[_i], _copy, _lim, true)
+        _i += 1
+    }
+    return undefined
+}
+
+-- where a deposit's units go: plan = the stacks topped up, left = units for a new entry,
+-- apart = stacks of the item it could not join. Dropped at (x, y) (its top-left cell), the
+-- stacks its w x h footprint covers come first, as the game joins the stack a drop collides
+-- with; the one it covers most first (the item is drawn centred on the pointer).
+SsStackPlan = func(_copy, _p, _x, _y, _w, _h) {
+    let _st = { plan : [], left : SsQty(_copy), apart : 0 }
+    let _lim = SsStackLimit(StructGet(_copy, "item"))
+    if ( _lim <= 1 ) { return _st }
+    let _es = ss_led.pages[_p]
+    let _seen = []
+    let _more = (_x >= 0) and (_y >= 0)
+    while ( _more ) {
+        let _best = undefined
+        let _ba = 0
+        let _i = 0
+        while ( _i < ArrayLength(_es) ) {
+            let _e = _es[_i]
+            let _a = SsOverlap(_x, _y, _w, _h, _e.x, _e.y, _e.w, _e.h)
+            if ( (_a > _ba) and (SsInList(_seen, _e.u) == false) ) {
+                _best = _e
+                _ba = _a
+            }
+            _i += 1
+        }
+        if ( _best == undefined ) {
+            _more = false
+        } else {
+            ArrayPush(_seen, _best.u)
+            SsStackOnto(_st, _p, _best, _copy, _lim, false)
+        }
+    }
+    SsStackPage(_st, _p, _copy, _lim)
+    let _q = 0
+    while ( _q < SS_PAGES ) {
+        if ( _q != _p ) { SsStackPage(_st, _q, _copy, _lim) }
+        _q += 1
+    }
+    return _st
+}
+
+-- cells two rectangles share
+SsOverlap = func(_x1, _y1, _w1, _h1, _x2, _y2, _w2, _h2) {
+    let _w = Min(_x1 + _w1, _x2 + _w2) - Max(_x1, _x2)
+    let _h = Min(_y1 + _h1, _y2 + _h2) - Max(_y1, _y2)
+    if ( (_w <= 0) or (_h <= 0) ) { return 0 }
+    return _w * _h
+}
+
+SsInList = func(_list, _v) {
+    let _i = 0
+    while ( _i < ArrayLength(_list) ) {
+        if ( _list[_i] == _v ) { return true }
+        _i += 1
+    }
+    return false
+}
+
+SsTouch = func(_list, _p) {
+    let _i = 0
+    while ( _i < ArrayLength(_list) ) {
+        if ( _list[_i] == _p ) { return undefined }
+        _i += 1
+    }
+    ArrayPush(_list, _p)
+    return undefined
+}
+
+SsOpPut = func(_cid, _a) {
+    let _loot = StructGet(_a, "loot")
+    if ( IsStruct(_loot) == false ) { return SsFail("bad") }
+    let _item = StructGet(_loot, "item")
+    if ( SsItemOk(_item) == false ) { return SsFail("item") }
+    if ( _item == SS_OLD_KEY ) { return SsFail("item") }
+    if ( StringLength(_item) > SS_ITEM_ID_MAX ) { return SsFail("item") }
+    if ( ItemIsQuestItem(_item) ) { return SsFail("quest") }
+    let _sz = ItemGetSize(_item)
+    if ( IsArray(_sz) == false ) { return SsFail("item") }
+    let _w = _sz[0]
+    let _h = _sz[1]
+    if ( (_w > SS_COLS) or (_h > SS_ROWS) ) { return SsFail("size") }
+    let _copy = SsDeep(_loot)
+    if ( IsStruct(_copy) == false ) { return SsFail("bad") }
+    if ( StringLength(JsonStringify(_copy, false)) > SS_LOOT_MAX ) { return SsFail("big") }
+    let _p = Clamp(SsInt(StructGet(_a, "page"), 0), 0, SS_PAGES - 1)
+    let _x = SsInt(StructGet(_a, "x"), -1)
+    let _y = SsInt(StructGet(_a, "y"), -1)
+    -- worked out before anything changes: the answer is all or nothing, as the depositor's
+    -- record holds the whole item and gets it all back on a refusal
+    let _st = SsStackPlan(_copy, _p, _x, _y, _w, _h)
+    let _pos = undefined
+    if ( _st.left > 0 ) {
+        _pos = SsLedPlace(_p, _x, _y, _w, _h)
+        if ( _pos == undefined ) { return SsFail("full") }
+    }
+    let _was = []
+    let _k = 0
+    while ( _k < SS_PAGES ) {
+        ArrayPush(_was, ss_dirty_pages[_k])
+        _k += 1
+    }
+    let _touched = []
+    let _n = 0
+    let _i = 0
+    while ( _i < ArrayLength(_st.plan) ) {
+        let _m = _st.plan[_i]
+        StructSet(_m[0].loot, "quantity", _m[3])
+        _n += _m[4]
+        SsTouch(_touched, _m[1])
+        _i += 1
+    }
+    let _u = -1
+    if ( _st.left > 0 ) {
+        _u = ss_led.next
+        if ( _st.left < SsQty(_copy) ) { StructSet(_copy, "quantity", _st.left) }
+        ArrayPush(ss_led.pages[_pos[0]], { u : _u, x : _pos[1], y : _pos[2], w : _w, h : _h, hc : "", ht : "", hs : "", loot : _copy })
+        SsTouch(_touched, _pos[0])
+    }
+    -- an item nobody could see would be lost to the squad: it goes in only if every page it
+    -- changed can be shared; otherwise every page is put back as it was
+    let _shared = []
+    let _ok = true
+    _i = 0
+    while ( _i < ArrayLength(_touched) ) {
+        if ( _ok ) {
+            if ( SsSharePage(_touched[_i]) ) { ArrayPush(_shared, _touched[_i]) } else { _ok = false }
+        }
+        _i += 1
+    }
+    if ( _ok == false ) {
+        _i = 0
+        while ( _i < ArrayLength(_st.plan) ) {
+            let _m = _st.plan[_i]
+            StructSet(_m[0].loot, "quantity", _m[2])
+            _i += 1
+        }
+        if ( _u >= 0 ) {
+            let _f = SsFindEntry(_u)
+            if ( _f != undefined ) { ss_led.pages[_f[0]] = SsWithout(ss_led.pages[_f[0]], _f[1]) }
+            -- its id is not given again: a page that can't be put back at once still shows it
+            -- until the next publish, and a take of it must find nothing
+            ss_led.next = _u + 1
+        }
+        _i = 0
+        while ( _i < ArrayLength(_touched) ) {
+            ss_dirty_pages[_touched[_i]] = _was[_touched[_i]]
+            _i += 1
+        }
+        -- the pages that went out changed go out again as they are now
+        _i = 0
+        while ( _i < ArrayLength(_shared) ) {
+            SsSharePage(_shared[_i])
+            _i += 1
+        }
+        return SsFail("full")
+    }
+    if ( _st.apart > 0 ) {
+        SsLog("kept apart from " + String(_st.apart) + " stack(s) of " + String(StructGet(_copy, "item")) + " that differ (durability or data)")
+    }
+    if ( _u >= 0 ) {
+        ss_led.next = _u + 1
+        return { ok : true, u : _u, page : _pos[0], x : _pos[1], y : _pos[2], n : _n }
+    }
+    let _t = _st.plan[0]
+    return { ok : true, u : _t[0].u, page : _t[1], x : _t[0].x, y : _t[0].y, n : _n }
+}
+
+SsOpTake = func(_cid, _o, _a, _sid) {
+    let _f = SsFindEntry(SsInt(StructGet(_a, "u"), -1))
+    if ( _f == undefined ) { return SsFail("gone") }
+    let _e = ss_led.pages[_f[0]][_f[1]]
+    if ( SsHolder(_e) != "" ) { return SsFail("busy") }
+    let _loot = SsDeep(_e.loot)
+    if ( IsStruct(_loot) == false ) { return SsFail("bad") }
+    if ( StringLength(JsonStringify(_loot, false)) > SS_LOOT_MAX ) { return SsFail("big") }
+    _e.hc = _cid
+    _e.ht = _o
+    _e.hs = _sid
+    ss_dirty_pages[_f[0]] = true
+    return { ok : true, u : _e.u, loot : _loot }
+}
+
+SsOpDone = func(_cid, _a, _sid) {
+    let _q = StructGet(_a, "q")
+    if ( IsNumber(_q) == false ) { return SsFail("bad") }
+    if ( (_q < 0) or (_q != Floor(_q)) ) { return SsFail("bad") }
+    let _f = SsFindEntry(SsInt(StructGet(_a, "u"), -1))
+    if ( _f == undefined ) { return SsFail("gone") }
+    let _e = ss_led.pages[_f[0]][_f[1]]
+    if ( (SsHolder(_e) != _cid) or (StructGet(_e, "ht") != StructGet(_a, "t")) ) { return SsFail("nothold") }
+    -- a refusal for another account is not this player id's answer: it is not kept as a receipt.
+    -- A caller whose account is unknown here (LAN) may be the holder: it asks again later.
+    if ( SsSidOk(_e, _sid) == false ) {
+        if ( _sid == "" ) { return { ok : false, retry : true, why : "who", other : true } }
+        return { ok : false, fatal : true, why : "nothold", other : true }
+    }
+    SsSettle(_f[0], _f[1], _e, _q)
+    return { ok : true }
+}
+
+SsOpMove = func(_cid, _a) {
+    let _u = SsInt(StructGet(_a, "u"), -1)
+    let _f = SsFindEntry(_u)
+    if ( _f == undefined ) { return SsFail("gone") }
+    let _e = ss_led.pages[_f[0]][_f[1]]
+    if ( SsHolder(_e) != "" ) { return SsFail("busy") }
+    let _tp = Clamp(SsInt(StructGet(_a, "page"), 0), 0, SS_PAGES - 1)
+    let _x = SsInt(StructGet(_a, "x"), -1)
+    let _y = SsInt(StructGet(_a, "y"), -1)
+    let _pos = undefined
+    if ( _x >= 0 ) {
+        if ( SsLedFits(_tp, _x, _y, _e.w, _e.h, _u) ) { _pos = [_x, _y] }
+    } else {
+        _pos = SsLedFree(_tp, _e.w, _e.h, _u)
+    }
+    if ( _pos == undefined ) { return SsFail("noroom") }
+    let _fp = _f[0]
+    let _ox = _e.x
+    let _oy = _e.y
+    let _pages = ss_led.pages
+    if ( _tp != _fp ) {
+        _pages[_fp] = SsWithout(_pages[_fp], _f[1])
+        ArrayPush(_pages[_tp], _e)
+        SsSharePage(_fp)
+    }
+    _e.x = _pos[0]
+    _e.y = _pos[1]
+    if ( SsSharePage(_tp) == false ) {
+        -- the page could not be shared: put it back as it was
+        if ( _tp != _fp ) {
+            _pages[_tp] = SsWithout(_pages[_tp], ArrayLength(_pages[_tp]) - 1)
+            ArrayPush(_pages[_fp], _e)
+        }
+        _e.x = _ox
+        _e.y = _oy
+        SsSharePage(_fp)
+        SsSharePage(_tp)
+        return SsFail("noroom")
+    }
+    return { ok : true }
+}
+
+SsRcptQty = func(_rcpt, _t, _u) {
+    let _i = 0
+    while ( _i < ArrayLength(_rcpt) ) {
+        let _x = _rcpt[_i]
+        if ( IsStruct(_x) ) {
+            if ( (StructGet(_x, "t") == _t) and (StructGet(_x, "u") == _u) ) {
+                return Max(0, SsInt(StructGet(_x, "q"), 0))
+            }
+        }
+        _i += 1
+    }
+    return 0
+}
+
+-- First call on every new contact with a host. Each entry this player holds is kept (a transfer
+-- for it still waits here), settled (it was taken: a receipt says how many) or let go.
+SsOpSync = func(_cid, _a, _sid) {
+    let _pend = StructGet(_a, "pend")
+    if ( IsArray(_pend) == false ) { _pend = [] }
+    let _rcpt = StructGet(_a, "rcpt")
+    if ( IsArray(_rcpt) == false ) { _rcpt = [] }
+    let _changed = false
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _es = ss_led.pages[_p]
+        let _i = ArrayLength(_es) - 1
+        while ( _i >= 0 ) {
+            let _e = _es[_i]
+            if ( (SsHolder(_e) == _cid) and SsSidOk(_e, _sid) ) {
+                let _t = StructGet(_e, "ht")
+                if ( ArrayContains(_pend, _t) == false ) {
+                    let _q = SsRcptQty(_rcpt, _t, _e.u)
+                    SsLog("sync: " + _cid + " settles item " + String(_e.u) + " with " + String(_q))
+                    SsSettle(_p, _i, _e, _q)
+                    _changed = true
+                }
+            }
+            _i -= 1
+        }
+        _p += 1
+    }
+    if ( _changed ) {
+        SsSaveLedger()
+        SsPublish(false)
+    }
+    return { ok : true }
+}
+
+-- A receipt's answer; a withdrawal's loot only while the entry is still held for that same op.
+SsReplay = func(_cid, _k, _o, _r, _sid) {
+    if ( (_k == "take") and (StructGet(_r, "ok") == true) ) {
+        let _f = SsFindEntry(StructGet(_r, "u"))
+        if ( _f != undefined ) {
+            let _e = ss_led.pages[_f[0]][_f[1]]
+            if ( (SsHolder(_e) == _cid) and (StructGet(_e, "ht") == _o) and SsSidOk(_e, _sid) ) {
+                return { ok : true, u : _e.u, loot : SsDeep(_e.loot) }
+            }
+        }
+        return SsFail("gone")
+    }
+    return SsClone(_r)
+}
+
+SsHandleOpInner = func(_a, _sid) {
+    if ( SsLoadLedger() == false ) { return SsRetry("notready") }
+    -- which stash this host shares now (asked by guests after a host change); changes nothing
+    if ( StructGet(_a, "k") == "who" ) { return { ok : true, lid : ss_led.lid, b : ss_boot } }
+    if ( StructGet(_a, "lid") != ss_led.lid ) { return SsRetry("host") }
+    let _cid = StructGet(_a, "cid")
+    let _o = StructGet(_a, "o")
+    let _k = StructGet(_a, "k")
+    if ( (IsString(_cid) == false) or (IsString(_o) == false) or (IsString(_k) == false) ) { return SsFail("bad") }
+    if ( (_cid == "") or (_o == "") ) { return SsFail("bad") }
+    if ( _k == "sync" ) { return SsOpSync(_cid, _a, _sid) }
+    let _rcs = SsReceipts(_cid)
+    let _g = SsSig(_k, _a)
+    let _hit = -1
+    let _i = 0
+    while ( (_i < ArrayLength(_rcs)) and (_hit == -1) ) {
+        if ( (_rcs[_i].o == _o) and (_rcs[_i].g == _g) ) { _hit = _i }
+        _i += 1
+    }
+    if ( _hit >= 0 ) { return SsReplay(_cid, _k, _o, _rcs[_hit].r, _sid) }
+    let _res = undefined
+    if ( _k == "put" ) {
+        _res = SsOpPut(_cid, _a)
+    } else if ( _k == "take" ) {
+        _res = SsOpTake(_cid, _o, _a, _sid)
+    } else if ( _k == "done" ) {
+        _res = SsOpDone(_cid, _a, _sid)
+    } else if ( _k == "move" ) {
+        _res = SsOpMove(_cid, _a)
+    } else {
+        return SsFail("bad")
+    }
+    if ( StructGet(_res, "other") == true ) {
+        StructRemove(_res, "other")
+        return _res
+    }
+    -- the change and its receipt go together; a withdrawal's receipt keeps no loot (see SsReplay)
+    let _keep = SsClone(_res)
+    if ( (_k == "take") and (StructGet(_res, "ok") == true) ) { _keep = { ok : true, u : _res.u } }
+    SsReceiptAdd(_cid, _o, _g, _keep, _sid)
+    SsSaveLedger()
+    SsPublish(false)
+    return _res
+}
+
+SsHandleOp = func(_from, _a) {
+    if ( IsStruct(_a) == false ) { return SsFail("bad") }
+    let _r = SsHandleOpInner(_a, SsSidOf(_from))
+    _r.o = StructGet(_a, "o")
+    _r.hk = SsSidOf(CoopGetLocalSlot())
+    return _r
+}
+
+-- ---------------------------------------------------------------- publishing (host / solo)
+-- The host's name, for "Shared stash of ...". The succession line starts with the host.
+SsHostName = func() {
+    let _slot = CoopGetLocalSlot()
+    let _line = CoopGetSuccession()
+    if ( IsArray(_line) ) {
+        if ( ArrayLength(_line) > 0 ) { _slot = _line[0] }
+    }
+    let _n = CoopGetPlayerName(_slot)
+    if ( IsString(_n) ) {
+        if ( _n != "" ) { return _n }
+    }
+    return "the host"
+}
+
+-- [u, item, quantity, durability (-1 = none), x, y, w, h, "h" being taken | "-"]
+SsPageView = func(_p) {
+    let _out = []
+    let _es = ss_led.pages[_p]
+    let _i = 0
+    while ( _i < ArrayLength(_es) ) {
+        let _e = _es[_i]
+        let _d = StructGet(_e.loot, "durability")
+        if ( IsNumber(_d) == false ) { _d = -1 } else { _d = Round(_d) }
+        -- the same width either way: a withdrawal never makes a page bigger than it was shared
+        let _held = "-"
+        if ( SsHolder(_e) != "" ) { _held = "h" }
+        ArrayPush(_out, [_e.u, StructGet(_e.loot, "item"), SsQty(_e.loot), _d, _e.x, _e.y, _e.w, _e.h, _held])
+        _i += 1
+    }
+    return _out
+}
+
+-- meta is always the same size (fixed-length ids, the account padded), so a stash whose pages
+-- fit with it always fits again: a meta that grew could leave the whole stash unshown.
+SsMeta = func() {
+    let _hk = SsSidOf(CoopGetLocalSlot())
+    if ( _hk == "" ) { _hk = SS_HK_NONE }
+    return { v : 1, lid : ss_led.lid, b : ss_boot, hk : _hk }
+}
+
+-- _all: (re)share the whole stash (a save was loaded, a session began, the host changed). The old
+-- meta goes first, so nobody reads one stash's pages under another's meta; the new meta comes
+-- last, once every page is shared.
+SsPublish = func(_all) {
+    if ( ss_led == undefined ) { return undefined }
+    if ( CoopIsHost() == false ) { return undefined }
+    if ( _all ) {
+        CoopStateSet("meta", undefined)
+        ss_boot = SsNewId("b")
+    }
+    let _failed = false
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        if ( _all or ss_dirty_pages[_p] ) {
+            if ( SsSharePage(_p) == false ) { _failed = true }
+        }
+        _p += 1
+    }
+    if ( _all and (_failed == false) ) {
+        if ( CoopStateSet("meta", SsMeta()) == false ) { _failed = true }
+    }
+    -- what could not be shared is tried again by the timer
+    if ( _failed and (ss_share_failed == false) ) { SsLog("the shared state is full: some of the stash could not be shared") }
+    ss_share_failed = _failed
+    if ( _all ) {
+        ss_need_publish = _failed
+    } else {
+        ss_retry_pages = _failed
+    }
+    return undefined
+}
+
+-- Nothing of an earlier save's stash stays shared (a host still in the menu).
+SsUnpublish = func() {
+    CoopStateSet("meta", undefined)
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        CoopStateSet("p" + String(_p), undefined)
+        _p += 1
+    }
+    return undefined
+}
+
+-- ---------------------------------------------------------------- what everyone sees
+SsCleanView = func(_s) {
+    let _out = []
+    let _i = 0
+    while ( _i < ArrayLength(_s) ) {
+        let _e = _s[_i]
+        if ( IsArray(_e) ) {
+            if ( ArrayLength(_e) >= 9 ) {
+                if ( IsNumber(_e[0]) and IsString(_e[1]) and IsNumber(_e[2]) and IsNumber(_e[3]) and IsNumber(_e[4]) and IsNumber(_e[5]) and IsNumber(_e[6]) and IsNumber(_e[7]) and IsString(_e[8]) ) {
+                    ArrayPush(_out, _e)
+                }
+            }
+        }
+        _i += 1
+    }
+    return _out
+}
+
+-- Only the pages that changed are read again, unless the stash itself (its lid) changed.
+SsRefreshView = func() {
+    ss_view_stale = false
+    ss_cache_dirty = true
+    let _m = CoopStateGet("meta", undefined)
+    let _ok = false
+    if ( IsStruct(_m) ) {
+        if ( IsString(StructGet(_m, "lid")) ) { _ok = true }
+    }
+    if ( _ok ) {
+        -- a guest may still see what its own game shared before it joined, until the host's arrives
+        if ( CoopIsActive() and (CoopIsHost() == false) ) {
+            if ( StructGet(_m, "b") == ss_boot ) { _ok = false }
+            -- after a host change: only the stash the new host names in its answer to "who" (the
+            -- old host's may still be shown, and the new host's may have come before the change)
+            if ( ss_need_confirm ) {
+                if ( (ss_host_b != "") and (StructGet(_m, "b") == ss_host_b) ) {
+                    ss_need_confirm = false
+                } else {
+                    _ok = false
+                }
+            }
+        }
+    }
+    let _all = ss_view_dirty or (_ok != ss_view_ok)
+    if ( _ok and ss_view_ok ) {
+        if ( StructGet(_m, "lid") != StructGet(ss_meta, "lid") ) { _all = true }
+        if ( StructGet(_m, "b") != StructGet(ss_meta, "b") ) { _all = true }
+    }
+    if ( _all ) {
+        -- another stash (or none): a press made on the old one is not for this one
+        ss_press_u = -1
+        ss_mydrag = false
+        ss_down_btn = ""
+    }
+    ss_view_dirty = false
+    ss_meta = _m
+    ss_view_ok = _ok
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        if ( _all or ss_page_stale[_p] ) {
+            let _v = []
+            if ( _ok ) {
+                let _s = CoopStateGet("p" + String(_p), undefined)
+                if ( IsArray(_s) ) { _v = SsCleanView(_s) }
+            }
+            ss_view[_p] = _v
+        }
+        ss_page_stale[_p] = false
+        _p += 1
+    }
+    return undefined
+}
+
+SsViewNeedsRefresh = func() {
+    return ss_view_dirty or ss_view_stale
+}
+
+SsCurrentLid = func() {
+    if ( SsViewNeedsRefresh() ) { SsRefreshView() }
+    if ( ss_view_ok ) { return StructGet(ss_meta, "lid") }
+    return ""
+}
+
+SsViewAt = func(_p, _cx, _cy) {
+    let _v = ss_view[_p]
+    let _i = 0
+    while ( _i < ArrayLength(_v) ) {
+        let _e = _v[_i]
+        if ( (_cx >= _e[4]) and (_cx < _e[4] + _e[6]) and (_cy >= _e[5]) and (_cy < _e[5] + _e[7]) ) { return _e }
+        _i += 1
+    }
+    return undefined
+}
+
+SsViewEntry = func(_p, _u) {
+    let _v = ss_view[_p]
+    let _i = 0
+    while ( _i < ArrayLength(_v) ) {
+        if ( _v[_i][0] == _u ) { return _v[_i] }
+        _i += 1
+    }
+    return undefined
+}
+
+SsViewFind = func(_u) {
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _e = SsViewEntry(_p, _u)
+        if ( _e != undefined ) { return _e }
+        _p += 1
+    }
+    return undefined
+}
+
+SsViewFits = func(_p, _x, _y, _w, _h, _skip) {
+    if ( (_x < 0) or (_y < 0) or (_x + _w > SS_COLS) or (_y + _h > SS_ROWS) ) { return false }
+    let _v = ss_view[_p]
+    let _i = 0
+    while ( _i < ArrayLength(_v) ) {
+        let _e = _v[_i]
+        if ( _e[0] != _skip ) {
+            if ( (_x < _e[4] + _e[6]) and (_e[4] < _x + _w) and (_y < _e[5] + _e[7]) and (_e[5] < _y + _h) ) { return false }
+        }
+        _i += 1
+    }
+    return true
+}
+
+-- A shown stack the item could join (the host decides): same item and durability, not being
+-- taken, under the stack limit. Page p: only stacks a w x h item at (x, y) covers; p = -1: any.
+SsViewStackFor = func(_loot, _p, _x, _y, _w, _h) {
+    let _item = StructGet(_loot, "item")
+    let _lim = SsStackLimit(_item)
+    if ( _lim <= 1 ) { return false }
+    let _d = StructGet(_loot, "durability")
+    if ( IsNumber(_d) == false ) { _d = -1 } else { _d = Round(_d) }
+    let _pg = 0
+    while ( _pg < SS_PAGES ) {
+        if ( (_p < 0) or (_p == _pg) ) {
+            let _v = ss_view[_pg]
+            let _i = 0
+            while ( _i < ArrayLength(_v) ) {
+                let _e = _v[_i]
+                let _here = true
+                if ( _p >= 0 ) { _here = (_x < _e[4] + _e[6]) and (_e[4] < _x + _w) and (_y < _e[5] + _e[7]) and (_e[5] < _y + _h) }
+                if ( _here and (_e[1] == _item) and (_e[8] == "-") and (_e[2] < _lim) and (_e[3] == _d) ) { return true }
+                _i += 1
+            }
+        }
+        _pg += 1
+    }
+    return false
+}
+
+SsViewHasRoom = func(_w, _h) {
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _used = 0
+        let _v = ss_view[_p]
+        let _i = 0
+        while ( _i < ArrayLength(_v) ) {
+            _used += _v[_i][6] * _v[_i][7]
+            _i += 1
+        }
+        if ( SS_COLS * SS_ROWS - _used >= _w * _h ) {
+            if ( SsOccFree(SsOccView(_p, -1), _w, _h) != undefined ) { return true }
+        }
+        _p += 1
+    }
+    return false
+}
+
+-- ---------------------------------------------------------------- talking to the host
+SsBackoff = func() {
+    ss_wait = ss_backoff
+    ss_backoff = Min(ss_backoff * 2, 32)
+    return undefined
+}
+
+SsKick = func() {
+    if ( ss_in_pump == false ) { SsPump() }
+    return undefined
+}
+
+SsHead = func(_lid) {
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        if ( (_r.st == "send") and SsRecFor(_r, _lid) ) { return _r }
+        _i += 1
+    }
+    return undefined
+}
+
+SsSendSync = func(_lid) {
+    let _pend = []
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        -- every withdrawal still to be settled at this stash id, whatever host account it waits
+        -- for: its item stays held (a settlement bound to another account must not be undone here)
+        if ( _r.lid == _lid ) {
+            if ( _r.k == "take" ) { ArrayPush(_pend, _r.o) }
+            if ( _r.k == "done" ) { ArrayPush(_pend, StructGet(_r.a, "t")) }
+        }
+        _i += 1
+    }
+    let _rc = []
+    _i = 0
+    while ( _i < ArrayLength(ss_client.rc) ) {
+        let _x = ss_client.rc[_i]
+        if ( StructGet(_x, "lid") == _lid ) { ArrayPush(_rc, { t : StructGet(_x, "t"), u : StructGet(_x, "u"), q : StructGet(_x, "q") }) }
+        _i += 1
+    }
+    ss_busy = true
+    ss_busy_o = "sync"
+    ss_busy_ticks = 0
+    ss_sync_try = _lid
+    SsCountSend()
+    let _sent = CoopCallHost("op", { lid : _lid, cid : ss_client.cid, o : "sync", k : "sync", pend : _pend, rcpt : _rc }, func(_res, _ok) {
+        SsOnSync(_res, _ok)
+        return undefined
+    })
+    if ( _sent == false ) {
+        ss_busy = false
+        SsBackoff()
+    }
+    return undefined
+}
+
+-- The id of the meta in shared state now, read or not ("" = none).
+SsRawMetaB = func() {
+    let _m = CoopStateGet("meta", undefined)
+    if ( IsStruct(_m) == false ) { return "" }
+    let _b = StructGet(_m, "b")
+    if ( IsString(_b) ) { return _b }
+    return ""
+}
+
+-- After a host change: ask the host which stash it shares. Only the host answers a call.
+SsSendWho = func(_b) {
+    ss_busy = true
+    ss_busy_o = ""
+    ss_busy_ticks = 0
+    ss_confirm_tried = _b
+    ss_who_gen = ss_host_gen
+    SsCountSend()
+    let _sent = CoopCallHost("op", { k : "who" }, func(_res, _ok) {
+        SsOnWho(_res, _ok)
+        return undefined
+    })
+    if ( _sent == false ) {
+        ss_busy = false
+        ss_confirm_tried = ""
+        SsBackoff()
+    }
+    return undefined
+}
+
+SsOnWho = func(_res, _ok) {
+    ss_busy = false
+    let _b = ""
+    if ( _ok and IsStruct(_res) ) {
+        if ( StructGet(_res, "ok") == true ) {
+            let _x = StructGet(_res, "b")
+            if ( IsString(_x) ) { _b = _x }
+        }
+    }
+    -- an answer from before another host change is not this host's
+    if ( ss_who_gen != ss_host_gen ) { _b = "" }
+    if ( _b == "" ) {
+        ss_confirm_tried = ""
+        SsBackoff()
+    } else {
+        ss_host_b = _b
+        ss_view_dirty = true
+        ss_backoff = 1
+    }
+    SsKick()
+    return undefined
+}
+
+SsOnSync = func(_res, _ok) {
+    ss_busy = false
+    if ( SsLoadClient() == false ) { return undefined }
+    let _good = false
+    if ( _ok and IsStruct(_res) ) {
+        if ( StructGet(_res, "ok") == true ) { _good = true }
+    }
+    if ( _good ) {
+        ss_sync_lid = ss_sync_try
+        ss_backoff = 1
+    } else {
+        SsBackoff()
+    }
+    SsKick()
+    return undefined
+}
+
+SsSend = func(_r) {
+    -- sent at least once: the host may hold an item for it from now on (see SsDropUnsent)
+    if ( StructGet(_r, "x") != true ) {
+        StructSet(_r, "x", true)
+        SsSaveJournal()
+    }
+    let _args = { lid : _r.lid, cid : ss_client.cid, o : _r.o, k : _r.k }
+    let _names = StructGetNames(_r.a)
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        -- n, it, tk: what a tracked withdrawal wants (kept by the client only)
+        let _nm = _names[_i]
+        if ( (_nm != "n") and (_nm != "it") and (_nm != "tk") ) { StructSet(_args, _nm, StructGet(_r.a, _nm)) }
+        _i += 1
+    }
+    ss_busy = true
+    ss_busy_o = _r.o
+    ss_busy_ticks = 0
+    SsCountSend()
+    let _sent = CoopCallHost("op", _args, func(_res, _ok) {
+        SsOnResult(_res, _ok)
+        return undefined
+    })
+    if ( _sent == false ) {
+        -- the game did not make the call (too big to send): the host never saw it, so it can
+        -- end here without waiting; a settlement keeps trying
+        ss_busy = false
+        SsLog("call not sent (" + _r.k + ")")
+        if ( _r.k == "done" ) {
+            SsBackoff()
+        } else {
+            SsResolveFatal(_r, "big")
+        }
+    }
+    return undefined
+}
+
+-- The host answers at most 30 calls a second from each guest: a guest sends at most
+-- SS_SENDS_PER_TICK per half second (the timer clears the count).
+SsCountSend = func() {
+    if ( CoopIsActive() and (CoopIsHost() == false) ) { ss_sends += 1 }
+    return undefined
+}
+
+-- One call out at a time; a host's transfers go in the order they were made. Transfers for
+-- another host wait for that host (they are never handed back here: that could duplicate).
+SsPump = func() {
+    if ( ss_in_pump ) { return undefined }
+    if ( SsLoadClient() == false ) { return undefined }
+    ss_in_pump = true
+    let _guard = 0
+    while ( _guard < 200 ) {
+        _guard += 1
+        let _go = false
+        if ( (ss_busy == false) and (ss_wait <= 0) and (ss_sends < SS_SENDS_PER_TICK) ) {
+            let _lid = SsCurrentLid()
+            if ( _lid != "" ) {
+                if ( ss_sync_lid != _lid ) {
+                    SsSendSync(_lid)
+                    _go = true
+                } else {
+                    let _r = SsHead(_lid)
+                    if ( _r != undefined ) {
+                        if ( SsStillWanted(_r) ) { SsSend(_r) }
+                        _go = true
+                    }
+                }
+            } else if ( ss_need_confirm ) {
+                let _mb = SsRawMetaB()
+                if ( (_mb != "") and (_mb != ss_confirm_tried) ) {
+                    SsSendWho(_mb)
+                    _go = true
+                }
+            }
+        }
+        if ( _go == false ) { _guard = 1000 }
+    }
+    ss_in_pump = false
+    return undefined
+}
+
+SsWhyText = func(_why) {
+    if ( _why == "full" ) { return "The shared stash is full: the item goes back to your bag." }
+    if ( _why == "quest" ) { return "Quest items can't go in the shared stash." }
+    if ( _why == "big" ) { return "That item carries too much data to share: it goes back to your bag." }
+    return "That item can't go in the shared stash: it goes back to your bag."
+}
+
+SsDeliver = func(_r, _loot) {
+    -- n: take only part of the stack (what a tracked craft still needs); the rest stays shared
+    let _cap = StructGet(_r.a, "n")
+    -- it, tk: a tracked withdrawal. An answer may come late (another host served the need
+    -- meanwhile, or this host rolled back to an older save): bring only what the tracked crafts
+    -- and quests still lack, and nothing if the entry now holds another item.
+    let _it = StructGet(_r.a, "it")
+    if ( IsString(_it) ) {
+        if ( StructGet(_loot, "item") != _it ) {
+            _cap = 0
+            SsLog("tracked withdrawal of " + _it + " answered with " + String(StructGet(_loot, "item")) + ": not taken")
+        } else {
+            let _tk = StructGet(_r.a, "tk")
+            if ( IsString(_tk) == false ) { _tk = "" }
+            let _short = Max(0, Floor(SsTrackedNeed(_it, _tk) - SsHaveOf(_it) - SsOutQty(_it, _r.lid)))
+            if ( IsNumber(_cap) ) { _cap = Min(_cap, _short) } else { _cap = _short }
+        }
+    }
+    let _added = 0
+    let _li = StructGet(_loot, "item")
+    let _before = 0
+    if ( IsString(_li) ) { _before = SsHaveOf(_li) }
+    if ( GameIsInHub() and PlayerExists() ) { _added = SsAddChunks(_loot, _cap) }
+    if ( IsString(_li) ) { SsNoteAdded(_li, _before, _added) }
+    let _u = StructGet(_r.a, "u")
+    let _t = _r.o
+    -- same step as the InventoryAdd calls: the bag and the journal never disagree in a save
+    _r.k = "done"
+    _r.o = SsNewId("o")
+    _r.a = { u : _u, t : _t, q : _added }
+    _r.st = "send"
+    SsSaveJournal()
+    SsLog("took " + String(_added) + " x " + String(StructGet(_loot, "item")) + " (item " + String(_u) + ")")
+    if ( _added > 0 ) { SsRecalcWeight() }
+    let _qty = SsQty(_loot)
+    if ( IsNumber(_cap) ) { _qty = Min(_qty, _cap) }
+    if ( IsString(_it) ) {
+        -- a count may lag behind the add: the item waits 2 s before it is looked at again; a bag
+        -- that refused waits 10 s (InventoryHasSpace may say yes where InventoryAdd says no)
+        if ( _added > 0 ) { StructSet(ss_auto_wait, _it, ss_tick + 5) }
+        if ( _added < _qty ) {
+            -- the bag refused: the rest of this batch is not sent either
+            StructSet(ss_auto_wait, _it, ss_tick + 21)
+            SsDropUnsent(_r.lid, _it)
+        }
+    }
+    if ( _added < _qty ) {
+        if ( SsFilled(_loot) ) {
+            SsSay("That container is filled: taking it out would lose most of what it holds, so it stays shared.")
+        } else if ( _added == 0 ) {
+            SsSay("No room in your bag.")
+        } else {
+            SsSay("Only part of the stack fit in your bag.")
+        }
+    }
+    return undefined
+}
+
+SsResolveOk = func(_r, _res) {
+    if ( _r.k == "take" ) {
+        -- the item is held for this account by the host that answered: its "done" goes there only
+        let _h = StructGet(_res, "hk")
+        if ( IsString(_h) ) {
+            if ( (_h != "") and (_h != SS_HK_NONE) ) { _r.hk = _h }
+        }
+        let _loot = StructGet(_res, "loot")
+        if ( IsStruct(_loot) ) {
+            SsDeliver(_r, _loot)
+        } else {
+            SsDropRecord(_r)
+        }
+        return undefined
+    }
+    if ( _r.k == "done" ) {
+        SsAddReceipt(_r.lid, StructGet(_r.a, "t"), StructGet(_r.a, "u"), StructGet(_r.a, "q"))
+    }
+    if ( _r.k == "put" ) {
+        let _l = StructGet(_r.a, "loot")
+        let _n = SsInt(StructGet(_res, "n"), 0)
+        if ( _n > 0 ) {
+            SsLog("stored " + String(SsQty(_l)) + " x " + String(StructGet(_l, "item")) + ", " + String(_n) + " of them onto stacks there (item " + String(StructGet(_res, "u")) + ")")
+        } else {
+            SsLog("stored " + String(SsQty(_l)) + " x " + String(StructGet(_l, "item")) + " as item " + String(StructGet(_res, "u")))
+        }
+    }
+    SsDropRecord(_r)
+    return undefined
+}
+
+SsResolveFatal = func(_r, _why) {
+    SsLog(_r.k + " refused: " + String(_why))
+    if ( _r.k == "put" ) {
+        _r.st = "ret"
+        SsSaveJournal()
+        SsSay(SsWhyText(_why))
+        SsGiveBacks()
+        return undefined
+    }
+    if ( _r.k == "take" ) {
+        if ( _why == "busy" ) {
+            SsSay("Another player is taking that item.")
+        } else {
+            SsSay("That item is no longer in the shared stash.")
+        }
+    }
+    if ( _r.k == "move" ) { SsSay("No room there.") }
+    SsDropRecord(_r)
+    return undefined
+}
+
+SsOnResult = func(_res, _ok) {
+    ss_busy = false
+    -- an answer that arrives after another save was loaded finds no record of its op there: it
+    -- is ignored, and that save's own journal sends the op again when it is loaded once more
+    if ( SsLoadClient() == false ) { return undefined }
+    if ( (_ok == false) or (IsStruct(_res) == false) ) {
+        -- no answer (time-out, session ended, host busy): send the same op again later
+        SsBackoff()
+        SsKick()
+        return undefined
+    }
+    let _o = StructGet(_res, "o")
+    if ( IsString(_o) == false ) { _o = ss_busy_o }
+    let _r = SsFindRecord(_o)
+    if ( _r != undefined ) {
+        if ( StructGet(_res, "ok") == true ) {
+            ss_backoff = 1
+            SsResolveOk(_r, _res)
+        } else if ( StructGet(_res, "retry") == true ) {
+            if ( StructGet(_res, "why") == "host" ) { ss_sync_lid = "" }
+            SsBackoff()
+        } else {
+            SsResolveFatal(_r, StructGet(_res, "why"))
+        }
+    }
+    SsKick()
+    return undefined
+}
+
+-- ---------------------------------------------------------------- player actions
+-- Checks everything that can be checked BEFORE the item leaves the screen: after LootTake the
+-- only exits are "the host has it", "back in the bag" or "waits in the journal".
+-- Why this item can't go in the shared stash ("" = it can).
+SsRefusal = func(_loot) {
+    let _item = StructGet(_loot, "item")
+    if ( SsItemOk(_item) == false ) { return "That item can't go in the shared stash." }
+    if ( _item == SS_OLD_KEY ) { return "The old shared stash key can't go in: it opens nothing now." }
+    if ( StringLength(_item) > SS_ITEM_ID_MAX ) { return "That item can't go in the shared stash." }
+    if ( ItemIsQuestItem(_item) ) { return "Quest items can't go in the shared stash." }
+    if ( SsFilled(_loot) ) { return "Empty this container first: a filled one can't go in the shared stash." }
+    let _sz = ItemGetSize(_item)
+    if ( IsArray(_sz) == false ) { return "That item can't go in the shared stash." }
+    if ( (_sz[0] > SS_COLS) or (_sz[1] > SS_ROWS) ) { return "That item is too big for the shared stash." }
+    let _n = StringLength(JsonStringify(SsClone(_loot), false))
+    if ( (_n == 0) or (_n > SS_LOOT_MAX) ) { return "That item carries too much data to share." }
+    return ""
+}
+
+-- Where a drag can come from on a screen other than the stash's: the player's own items. A
+-- trader's stock ("other inventory") and anything the documentation doesn't name (the sell and
+-- buy tables) can't be taken there (LootTake).
+SsOwnSource = func(_from) {
+    if ( IsString(_from) == false ) { return false }
+    if ( (_from == "player inventory") or StringStartsWith(_from, "quick slot") ) { return true }
+    if ( StringStartsWith(_from, "weapon slot") ) { return true }
+    return (_from == "armor slot") or (_from == "backpack slot") or (_from == "headset slot")
+}
+
+SsDeposit = func(_loot, _page, _x, _y) {
+    if ( GameIsInHub() == false ) {
+        SsSay("The shared stash can only be used in the hideout.")
+        return false
+    }
+    if ( SsLoadClient() == false ) { return false }
+    let _lid = SsCurrentLid()
+    if ( _lid == "" ) {
+        SsSay("Waiting for the host's shared stash...")
+        return false
+    }
+    if ( IsStruct(_loot) == false ) { return false }
+    let _why = SsRefusal(_loot)
+    if ( _why != "" ) {
+        SsSay(_why)
+        return false
+    }
+    let _item = _loot.item
+    let _sz = ItemGetSize(_item)
+    if ( SsJournalRoom(_lid) == false ) {
+        SsSay("Too many transfers waiting; try again in a moment.")
+        return false
+    }
+    let _copy = JsonParse(JsonStringify(SsClone(_loot), false))
+    if ( IsStruct(_copy) == false ) { return false }
+    if ( (SsViewHasRoom(_sz[0], _sz[1]) == false) and (SsViewStackFor(_loot, -1, -1, -1, 0, 0) == false) ) {
+        SsSay("The shared stash is full.")
+        return false
+    }
+    if ( LootTake(_loot) == false ) {
+        if ( StashIsOpen() or (InventoryIsOpen() == false) ) {
+            SsSay("That item can't be moved from here.")
+        } else {
+            SsSay("While trading, only items in your bag or quick slots can go in the shared stash.")
+        }
+        return false
+    }
+    SsQueueRecord(_lid, "put", { page : _page, x : _x, y : _y, loot : _copy })
+    SsRecalcWeight()
+    SsPump()
+    return true
+}
+
+SsWithdraw = func(_u) {
+    if ( GameIsInHub() == false ) { return false }
+    if ( SsLoadClient() == false ) { return false }
+    let _lid = SsCurrentLid()
+    if ( _lid == "" ) {
+        SsSay("Waiting for the host's shared stash...")
+        return false
+    }
+    if ( SsPendingFor(_u, _lid) ) { return false }
+    let _e = SsViewFind(_u)
+    if ( _e == undefined ) { return false }
+    if ( _e[8] == "h" ) {
+        SsSay("Another player is taking that item.")
+        return false
+    }
+    if ( SsJournalRoom(_lid) == false ) {
+        SsSay("Too many transfers waiting; try again in a moment.")
+        return false
+    }
+    SsQueueRecord(_lid, "take", { u : _u })
+    SsPump()
+    return true
+}
+
+SsQueueMove = func(_u, _page, _x, _y) {
+    if ( SsLoadClient() == false ) { return false }
+    let _lid = SsCurrentLid()
+    if ( _lid == "" ) { return false }
+    if ( SsPendingFor(_u, _lid) ) { return false }
+    if ( SsJournalRoom(_lid) == false ) { return false }
+    SsQueueRecord(_lid, "move", { u : _u, page : _page, x : _x, y : _y })
+    SsPump()
+    return true
+}
+
+-- What tracked crafts and quests ask of an item (_kind "craft" or "quest"; "" = both). A base
+-- module's Track at the build site is a craft-type track on its kit.
+SsTrackedNeed = func(_item, _kind) {
+    if ( SsItemOk(_item) == false ) { return 0 }
+    let _t = ItemGetTracked(_item)
+    if ( IsArray(_t) == false ) { return 0 }
+    let _need = 0
+    let _i = 0
+    while ( _i < ArrayLength(_t) ) {
+        if ( IsStruct(_t[_i]) ) {
+            let _n = StructGet(_t[_i], "need")
+            if ( IsNumber(_n) and ((_kind == "") or (StructGet(_t[_i], "kind") == _kind)) ) { _need += _n }
+        }
+        _i += 1
+    }
+    return _need
+}
+
+-- How many more of an item tracked crafts and quests want than the player holds.
+SsTrackedDeficit = func(_item, _lid) {
+    let _need = SsTrackedNeed(_item, "")
+    if ( _need <= 0 ) { return 0 }
+    return _need - SsHaveOf(_item) - SsOutQty(_item, _lid)
+}
+
+-- How many of an item are on their way to the bag (withdrawals not answered yet).
+SsPendingQty = func(_item, _lid) {
+    let _n = 0
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _v = ss_view[_p]
+        let _i = 0
+        while ( _i < ArrayLength(_v) ) {
+            if ( _v[_i][1] == _item ) { _n += SsPendingTakeQty(_v[_i][0], _lid, _v[_i][2]) }
+            _i += 1
+        }
+        _p += 1
+    }
+    return _n
+}
+
+-- How many of a shared stack (_qty) a withdrawal not answered yet will bring (0 = none waits).
+SsPendingTakeQty = func(_u, _lid, _qty) {
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        if ( SsRecFor(_r, _lid) and (_r.k == "take") and (_r.st == "send") ) {
+            if ( StructGet(_r.a, "u") == _u ) {
+                let _n = StructGet(_r.a, "n")
+                if ( IsNumber(_n) ) { return Min(_qty, _n) }
+                return _qty
+            }
+        }
+        _i += 1
+    }
+    return 0
+}
+
+-- Withdraw up to _want of an item for tracked needs (_kind as SsTrackedNeed), from as many shared
+-- stacks as it takes; the last one only in part (the rest of it stays shared). Every record says
+-- how many it wants and of what. Returns how many were asked for.
+SsTakeFor = func(_item, _want, _lid, _kind) {
+    let _left = Floor(_want)
+    let _room = SsJournalRoomLeft(_lid)
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _v = ss_view[_p]
+        let _i = 0
+        while ( _i < ArrayLength(_v) ) {
+            let _e = _v[_i]
+            if ( (_left > 0) and (_room > 0) and (_e[1] == _item) and (_e[8] != "h") ) {
+                if ( SsPendingFor(_e[0], _lid) == false ) {
+                    let _n = Min(_left, _e[2])
+                    SsQueueRecord(_lid, "take", { u : _e[0], n : _n, it : _item, tk : _kind })
+                    _left -= _n
+                    _room -= 1
+                }
+            }
+            _i += 1
+        }
+        _p += 1
+    }
+    return Floor(_want) - _left
+}
+
+SsTakeTracked = func() {
+    if ( SsLoadClient() == false ) { return undefined }
+    let _lid = SsCurrentLid()
+    if ( _lid == "" ) {
+        SsSay("Waiting for the host's shared stash...")
+        return undefined
+    }
+    let _seen = {}
+    let _queued = 0
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _v = ss_view[_p]
+        let _i = 0
+        while ( _i < ArrayLength(_v) ) {
+            let _it = _v[_i][1]
+            if ( StructExists(_seen, _it) == false ) {
+                StructSet(_seen, _it, true)
+                let _d = SsTrackedDeficit(_it, _lid)
+                if ( _d > 0 ) { _d -= SsPendingQty(_it, _lid) }
+                if ( _d > 0 ) { _queued += SsTakeFor(_it, _d, _lid, "") }
+            }
+            _i += 1
+        }
+        _p += 1
+    }
+    if ( _queued == 0 ) {
+        SsSay("Nothing here is needed by a tracked craft or quest.")
+    } else {
+        SsSay("Taking " + String(_queued) + " for tracked crafts and quests.")
+        SsPump()
+    }
+    return undefined
+}
+
+-- How many of an item the shown shared stash holds (0 when none is shown).
+SsSharedCount = func(_item) {
+    if ( SsCurrentLid() == "" ) { return 0 }
+    let _n = 0
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _v = ss_view[_p]
+        let _i = 0
+        while ( _i < ArrayLength(_v) ) {
+            if ( _v[_i][1] == _item ) { _n += _v[_i][2] }
+            _i += 1
+        }
+        _p += 1
+    }
+    return _n
+}
+
+-- Trader and bag screens: everything on the shown shared page goes to the bag (to sell it).
+SsTakePage = func() {
+    if ( SsLoadClient() == false ) { return undefined }
+    let _lid = SsCurrentLid()
+    if ( _lid == "" ) {
+        SsSay("Waiting for the host's shared stash...")
+        return undefined
+    }
+    let _v = ss_view[ss_page]
+    let _queued = 0
+    let _more = 0
+    let _i = 0
+    while ( _i < ArrayLength(_v) ) {
+        let _e = _v[_i]
+        if ( (_e[8] != "h") and (SsPendingFor(_e[0], _lid) == false) ) {
+            if ( SsJournalRoom(_lid) ) {
+                SsQueueRecord(_lid, "take", { u : _e[0] })
+                _queued += 1
+            } else {
+                _more += 1
+            }
+        }
+        _i += 1
+    }
+    if ( _queued == 0 ) {
+        if ( _more > 0 ) {
+            SsSay("Too many transfers waiting; try again in a moment.")
+        } else {
+            SsSay("Nothing on this page to take.")
+        }
+    } else {
+        SsPump()
+        if ( _more > 0 ) {
+            SsSay("Taking " + String(_queued) + " item(s); press again for the other " + String(_more) + ".")
+        } else {
+            SsSay("Taking " + String(_queued) + " item(s) to your bag.")
+        }
+    }
+    return undefined
+}
+
+-- What the player tracks (a base module at its build site, a recipe, a quest) is kept supplied
+-- from the shared stash, in the hideout, every second: what it still lacks beyond the bag, the
+-- personal stash and the player's deposits on their way goes to the bag, also when it reaches
+-- the shared stash later. While a transfer of the item waits on this stash nothing more is asked
+-- (what is on its way is not counted yet). All of it when it fits in the bag, else one stack at a
+-- time; after a delivery the item waits 2 s, after a bag refusal 10 s (see SsDeliver).
+SsAutoSupply = func() {
+    if ( GameIsInHub() == false ) { return undefined }
+    if ( PlayerExists() == false ) { return undefined }
+    if ( SsLoadClient() == false ) { return undefined }
+    let _lid = SsCurrentLid()
+    if ( _lid == "" ) { return undefined }
+    SsDropUnsent(_lid, "")
+    -- this stash's waiting transfers, read once: the entries they are for, and the room left
+    let _pend = {}
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        if ( SsRecFor(_r, _lid) and (_r.k != "put") ) { StructSet(_pend, String(StructGet(_r.a, "u")), true) }
+        _i += 1
+    }
+    let _room = SsJournalRoomLeft(_lid)
+    if ( _room <= 0 ) { return undefined }
+    -- the shared stacks of each item
+    let _stacks = {}
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        let _v = ss_view[_p]
+        let _j = 0
+        while ( _j < ArrayLength(_v) ) {
+            let _e = _v[_j]
+            let _l = StructGet(_stacks, _e[1])
+            if ( IsArray(_l) == false ) { _l = [] }
+            ArrayPush(_l, _e)
+            StructSet(_stacks, _e[1], _l)
+            _j += 1
+        }
+        _p += 1
+    }
+    let _items = StructGetNames(_stacks)
+    let _said = ""
+    let _total = 0
+    -- one item per look (two items' InventoryHasSpace would count the same free cells), at most 8
+    -- transfers (what was never sent is dropped when the session changes: SsDropUnsent)
+    _room = Min(_room, 8)
+    let _len = ArrayLength(_items)
+    let _start = ss_auto_turn
+    if ( _start >= _len ) { _start = 0 }
+    let _k = 0
+    while ( _k < _len ) {
+        let _ix = _start + _k
+        if ( _ix >= _len ) { _ix -= _len }
+        let _it = _items[_ix]
+        let _l = StructGet(_stacks, _it)
+        let _ok = (_room > 0) and (_total == 0)
+        let _w = StructGet(ss_auto_wait, _it)
+        if ( IsNumber(_w) ) {
+            if ( ss_tick < _w ) { _ok = false }
+        }
+        let _m = 0
+        while ( _m < ArrayLength(_l) ) {
+            if ( StructExists(_pend, String(_l[_m][0])) ) { _ok = false }
+            _m += 1
+        }
+        if ( _ok ) {
+            let _n = SsTrackedNeed(_it, "")
+            if ( _n > 0 ) {
+                let _d = Floor(_n - SsHaveOf(_it) - SsOutQty(_it, _lid))
+                if ( _d <= 0 ) {
+                    -- met: what was asked for and never sent can go
+                    SsDropUnsent(_lid, _it)
+                }
+                if ( _d > 0 ) {
+                    if ( InventoryHasSpace(_it, 1) ) {
+                        let _all = InventoryHasSpace(_it, _d)
+                        let _left = _d
+                        let _q = 0
+                        _m = 0
+                        while ( (_m < ArrayLength(_l)) and (_left > 0) and (_room > 0) ) {
+                            let _e = _l[_m]
+                            if ( _e[8] != "h" ) {
+                                let _t = Min(_left, _e[2])
+                                SsQueueRecord(_lid, "take", { u : _e[0], n : _t, it : _it, tk : "" })
+                                _room -= 1
+                                _q += _t
+                                _left -= _t
+                                if ( _all == false ) { _left = 0 }
+                            }
+                            _m += 1
+                        }
+                        if ( _q > 0 ) {
+                            ss_auto_turn = _ix + 1
+                            SsLog("tracked " + _it + ": need " + String(_n) + " (" + SsTrackedKinds(_it) + "), taking " + String(_q))
+                            _total += _q
+                            if ( _said != "" ) { _said += ", " }
+                            _said += String(_q) + " " + SsItemName(_it)
+                        }
+                    }
+                }
+            }
+        }
+        _k += 1
+    }
+    if ( _total > 0 ) {
+        SsSay("Shared stash: taking " + _said + " for what you track.")
+        SsPump()
+    }
+    return undefined
+}
+
+-- The kinds of tracking that ask for an item, for the log ("craft", "quest", ...).
+SsTrackedKinds = func(_item) {
+    let _t = ItemGetTracked(_item)
+    let _out = ""
+    if ( IsArray(_t) ) {
+        let _i = 0
+        while ( _i < ArrayLength(_t) ) {
+            if ( IsStruct(_t[_i]) ) {
+                if ( _out != "" ) { _out += "," }
+                _out += String(StructGet(_t[_i], "kind")) + " " + String(StructGet(_t[_i], "need"))
+            }
+            _i += 1
+        }
+    }
+    return _out
+}
+
+-- ---------------------------------------------------------------- screen layout
+SsIsOpen = func() {
+    if ( ss_screen_stash ) { return ss_open_stash }
+    return ss_open_other
+}
+
+SsSetOpen = func(_v) {
+    if ( ss_screen_stash ) { ss_open_stash = _v } else { ss_open_other = _v }
+    ss_cache_dirty = true
+    ss_press_u = -1
+    ss_mydrag = false
+    if ( _v ) {
+        SsPump()
+        if ( SsCurrentLid() == "" ) {
+            SsSay("Waiting for the host's shared stash...")
+        } else if ( CoopIsActive() ) {
+            SsSay("Shared stash of " + SsHostName())
+        }
+    }
+    return undefined
+}
+
+-- The shared page sits where the stash grid is (64-px cells, like a 15th stash page). Everything
+-- is measured from the stash grid's top-left, which the game reports in stash_page_draw.
+SsGeom = func() {
+    let _ax = 1208
+    let _ay = 224
+    if ( ss_screen_stash and (ss_anchor_ttl > 0) ) {
+        _ax = ss_anchor_x
+        _ay = ss_anchor_y
+    }
+    ss_c = 64
+    ss_gx = _ax
+    ss_gy = _ay
+    ss_px1 = ss_gx - 4
+    ss_px2 = ss_gx + SS_COLS * 64 + 4
+    ss_gw = SS_COLS * ss_c
+    ss_gh = SS_ROWS * ss_c
+    ss_py1 = ss_gy - 60
+    -- no margin below the grid: the game's Store All button is just under it
+    ss_py2 = ss_gy + ss_gh
+    ss_hx = ss_px1 + 8
+    ss_hy = ss_gy - 52
+    ss_sort_x1 = _ax + 472
+    ss_sort_y1 = _ay - 64
+    ss_sort_x2 = _ax + 512
+    ss_sort_y2 = _ay - 24
+    ss_hole_x1 = ss_sort_x1 - 4
+    ss_hole_y2 = ss_sort_y2 + 4
+    -- the "Shared" tab: right under the stash's 14 page tabs
+    ss_tx1 = _ax + 544
+    ss_ty1 = _ay + 708
+    ss_tx2 = _ax + 608
+    ss_ty2 = _ay + 760
+    -- the game's own page tabs (stash pages, or a trader's shelves)
+    ss_vx1 = _ax + 544
+    ss_vy1 = _ay - 76
+    ss_vx2 = _ax + 608
+    ss_vy2 = _ay + 704
+    return undefined
+}
+
+-- On the panel as drawn: the corner left open around the stash's Sort button is not ours.
+SsOnPanel = func(_x, _y) {
+    if ( SsIn(_x, _y, ss_px1, ss_py1, ss_px2, ss_py2) == false ) { return false }
+    if ( SsIn(_x, _y, ss_hole_x1, ss_py1, ss_px2, ss_hole_y2) ) { return false }
+    return true
+}
+
+SsButtonAt = func(_mx, _my) {
+    let _i = 0
+    while ( _i < SS_PAGES ) {
+        let _x1 = ss_hx + _i * 44
+        if ( SsIn(_mx, _my, _x1, ss_hy, _x1 + 40, ss_hy + 40) ) { return "p" + String(_i) }
+        _i += 1
+    }
+    let _tx = ss_hx + SS_PAGES * 44 + 4
+    if ( SsIn(_mx, _my, _tx, ss_hy, _tx + 128, ss_hy + 40) ) { return "take" }
+    return ""
+}
+
+-- The id of the shared stash shown now ("" = none).
+SsShownB = func() {
+    SsCurrentLid()
+    if ( ss_view_ok == false ) { return "" }
+    let _b = StructGet(ss_meta, "b")
+    if ( IsString(_b) ) { return _b }
+    return ""
+}
+
+-- The shared item under the pointer (-1 = none).
+SsUnder = func(_mx, _my) {
+    if ( ss_view_ok == false ) { return -1 }
+    let _cell = SsCellAt(_mx, _my)
+    if ( _cell == undefined ) { return -1 }
+    let _e = SsViewAt(ss_page, _cell[0], _cell[1])
+    if ( _e == undefined ) { return -1 }
+    return _e[0]
+}
+
+SsPageAt = func(_mx, _my) {
+    let _i = 0
+    while ( _i < SS_PAGES ) {
+        let _x1 = ss_hx + _i * 44
+        if ( SsIn(_mx, _my, _x1, ss_hy, _x1 + 40, ss_hy + 40) ) { return _i }
+        _i += 1
+    }
+    return -1
+}
+
+SsCellAt = func(_mx, _my) {
+    if ( SsIn(_mx, _my, ss_gx, ss_gy, ss_gx + ss_gw, ss_gy + ss_gh) == false ) { return undefined }
+    return [Floor((_mx - ss_gx) / ss_c), Floor((_my - ss_gy) / ss_c)]
+}
+
+-- Top-left cell for an item of w x h dropped with the pointer at its middle.
+SsDropCell = func(_w, _h, _mx, _my) {
+    let _x = Floor((_mx - ss_gx) / ss_c - (_w - 1) / 2)
+    let _y = Floor((_my - ss_gy) / ss_c - (_h - 1) / 2)
+    return [Clamp(_x, 0, SS_COLS - _w), Clamp(_y, 0, SS_ROWS - _h)]
+}
+
+-- ---------------------------------------------------------------- drawing
+SsFont = func(_f) {
+    if ( (_f != undefined) and (_f != -1) ) { DrawSetFont(_f) }
+    return undefined
+}
+
+SsFitScale = func(_text, _maxw) {
+    let _w = StringWidth(_text, 1)
+    if ( (_w <= _maxw) or (_w <= 0) ) { return 1 }
+    return _maxw / _w
+}
+
+SsDrawButton = func(_x1, _y1, _x2, _y2, _label, _hover, _active) {
+    let _spr = ss_spr_dark
+    let _col = "#ECE6D8"
+    if ( _active ) {
+        _spr = ss_spr_btn
+        _col = "#1A1A1A"
+    }
+    let _frm = 0
+    if ( _hover ) { _frm = 1 }
+    DrawSpriteStretched(_spr, _frm, _x1, _y1, _x2 - _x1, _y2 - _y1)
+    SsFont(ss_font_s)
+    DrawText(Floor((_x1 + _x2) / 2), Floor((_y1 + _y2) / 2), _label, _col, 1, SsFitScale(_label, _x2 - _x1 - 8), fa_center, fa_middle)
+    DrawResetFont()
+    return undefined
+}
+
+SsPaintEntry = func(_ox, _oy, _e, _lid) {
+    let _c = ss_c
+    let _x1 = _ox + _e[4] * _c
+    let _y1 = _oy + _e[5] * _c
+    let _x2 = _x1 + _e[6] * _c
+    let _y2 = _y1 + _e[7] * _c
+    DrawRectangle(_x1 + 1, _y1 + 1, _x2 - 1, _y2 - 1, "#1F2A23", 1, false)
+    DrawRectangle(_x1 + 1, _y1 + 1, _x2 - 1, _y2 - 1, "#3F4D41", 1, true)
+    let _spr = -1
+    if ( SsItemOk(_e[1]) ) { _spr = ItemGetSprite(_e[1], "inventory") }
+    SsFont(ss_font_s)
+    if ( _spr != -1 ) {
+        DrawSpriteStretched(_spr, 0, _x1, _y1, _x2 - _x1, _y2 - _y1)
+    } else {
+        DrawText(Floor((_x1 + _x2) / 2), Floor((_y1 + _y2) / 2), "?", "#C9C2B0", 1, 1, fa_center, fa_middle)
+    }
+    let _lim = SsStackLimit(_e[1])
+    if ( (_e[2] > 1) or (_lim > 1) ) {
+        DrawText(_x2 - 4, _y2 - 2, String(_e[2]), "#ECE6D8", 1, 1, fa_right, fa_bottom)
+    }
+    if ( (_lim <= 1) and (_e[3] >= 0) and (_e[3] < 100) ) {
+        let _col = "#6FA65A"
+        if ( _e[3] < 50 ) { _col = "#C9A23A" }
+        if ( _e[3] < 20 ) { _col = "#B4483C" }
+        DrawRectangle(_x1 + 4, _y2 - 7, _x1 + 4 + (_x2 - _x1 - 8) * _e[3] / 100, _y2 - 4, _col, 1, false)
+    }
+    if ( (_e[8] == "h") or SsPendingFor(_e[0], _lid) ) {
+        DrawRectangle(_x1 + 1, _y1 + 1, _x2 - 1, _y2 - 1, "#000000", 0.6, false)
+        DrawText(Floor((_x1 + _x2) / 2), Floor((_y1 + _y2) / 2), "...", "#F2E6C8", 1, 1, fa_center, fa_middle)
+    }
+    DrawResetFont()
+    return undefined
+}
+
+SsPaintGrid = func(_ox, _oy) {
+    DrawRectangle(_ox, _oy, _ox + ss_gw, _oy + ss_gh, "#121513", 1, false)
+    let _i = 0
+    while ( _i <= SS_COLS ) {
+        DrawLine(_ox + _i * ss_c, _oy, _ox + _i * ss_c, _oy + ss_gh, "#2B322D", 1, 1)
+        _i += 1
+    }
+    _i = 0
+    while ( _i <= SS_ROWS ) {
+        DrawLine(_ox, _oy + _i * ss_c, _ox + ss_gw, _oy + _i * ss_c, "#2B322D", 1, 1)
+        _i += 1
+    }
+    if ( ss_view_ok ) {
+        let _lid = StructGet(ss_meta, "lid")
+        let _v = ss_view[ss_page]
+        _i = 0
+        while ( _i < ArrayLength(_v) ) {
+            SsPaintEntry(_ox, _oy, _v[_i], _lid)
+            _i += 1
+        }
+    }
+    return undefined
+}
+
+-- The page changes rarely: keep it in a UI cache and redraw it only when something changed.
+SsDrawGrid = func() {
+    if ( ss_cache_dirty == false ) {
+        if ( UiCacheDraw("ss_page", ss_gx, ss_gy) ) { return undefined }
+    }
+    if ( UiCacheBegin("ss_page", ss_gw + 1, ss_gh + 1) ) {
+        SsPaintGrid(0, 0)
+        UiCacheEnd()
+        ss_cache_dirty = false
+        if ( UiCacheDraw("ss_page", ss_gx, ss_gy) ) { return undefined }
+    }
+    SsPaintGrid(ss_gx, ss_gy)
+    return undefined
+}
+
+SsDragOk = func(_gdrag) {
+    if ( IsStruct(_gdrag) == false ) { return false }
+    let _loot = StructGet(_gdrag, "loot")
+    if ( IsStruct(_loot) == false ) { return false }
+    if ( SsRefusal(_loot) != "" ) { return false }
+    if ( ss_screen_stash ) { return true }
+    return SsOwnSource(StructGet(_gdrag, "from"))
+}
+
+SsDrawGhost = func(_item, _x, _y, _w, _h, _fits) {
+    let _x1 = ss_gx + _x * ss_c
+    let _y1 = ss_gy + _y * ss_c
+    let _col = "#8C3A3A"
+    if ( _fits ) { _col = "#5E8C4A" }
+    DrawRectangle(_x1, _y1, _x1 + _w * ss_c, _y1 + _h * ss_c, _col, 0.45, false)
+    if ( SsItemOk(_item) ) {
+        let _spr = ItemGetSprite(_item, "inventory")
+        if ( _spr != -1 ) { DrawSpriteStretchedExt(_spr, 0, _x1, _y1, _w * ss_c, _h * ss_c, 16777215, 0.75) }
+    }
+    return undefined
+}
+
+SsStatusText = func() {
+    if ( ss_view_ok == false ) { return "Offline" }
+    if ( ss_ready == false ) { return "" }
+    let _lid = StructGet(ss_meta, "lid")
+    let _n = 0
+    let _ret = 0
+    let _other = 0
+    let _i = 0
+    while ( _i < ArrayLength(ss_journal) ) {
+        let _r = ss_journal[_i]
+        if ( _r.st == "ret" ) {
+            _ret += 1
+        } else if ( SsRecFor(_r, _lid) ) {
+            _n += 1
+        } else {
+            _other += 1
+        }
+        _i += 1
+    }
+    if ( _ret > 0 ) { return "Bag full: " + String(_ret) }
+    if ( _n > 0 ) { return "Syncing " + String(_n) }
+    if ( _other > 0 ) { return String(_other) + " waiting" }
+    return ""
+}
+
+SsDrawTip = func(_mx, _my, _e) {
+    let _lines = [SsItemName(_e[1])]
+    if ( _e[2] > 1 ) { ArrayPush(_lines, "Quantity: " + String(_e[2])) }
+    if ( (_e[3] >= 0) and (SsStackLimit(_e[1]) <= 1) ) { ArrayPush(_lines, "Durability: " + String(Round(_e[3])) + "%") }
+    if ( _e[8] == "h" ) {
+        ArrayPush(_lines, "Being taken by a player")
+    } else {
+        ArrayPush(_lines, "Click: take to bag   Drag: move")
+    }
+    DrawResetFont()
+    let _lh = Max(22, StringHeight("Ag") + 4)
+    let _w = 0
+    let _i = 0
+    while ( _i < ArrayLength(_lines) ) {
+        _w = Max(_w, StringWidth(_lines[_i], 1))
+        _i += 1
+    }
+    let _h = ArrayLength(_lines) * _lh + 12
+    let _x1 = Min(_mx + 20, 1920 - _w - 24)
+    let _y1 = Min(_my + 16, 1080 - _h - 4)
+    DrawRectangle(_x1, _y1, _x1 + _w + 20, _y1 + _h, "#101210", 0.95, false)
+    DrawRectangle(_x1, _y1, _x1 + _w + 20, _y1 + _h, "#55634F", 1, true)
+    _i = 0
+    while ( _i < ArrayLength(_lines) ) {
+        let _col = "#C9C2B0"
+        if ( _i == 0 ) { _col = "#F2E6C8" }
+        DrawText(_x1 + 10, _y1 + 6 + _i * _lh, _lines[_i], _col, 1, 1, fa_left, fa_top)
+        _i += 1
+    }
+    DrawResetFont()
+    return undefined
+}
+
+SsDrawPanel = func(_mx, _my, _over, _gdrag) {
+    -- drawn in two parts, around the stash's own Sort button (it stays visible and the game's)
+    DrawRectangle(ss_px1, ss_py1, ss_hole_x1, ss_hole_y2, "#181B19", 1, false)
+    DrawRectangle(ss_px1, ss_hole_y2, ss_px2, ss_py2, "#181B19", 1, false)
+    DrawRectangle(ss_px1, ss_hole_y2, ss_px2, ss_py2, "#55634F", 1, true)
+    let _hb = ""
+    if ( _over ) { _hb = SsButtonAt(_mx, _my) }
+    let _dragging = (_gdrag != undefined) or ss_mydrag
+    let _i = 0
+    while ( _i < SS_PAGES ) {
+        let _x1 = ss_hx + _i * 44
+        SsDrawButton(_x1, ss_hy, _x1 + 40, ss_hy + 40, String(_i + 1), _hb == ("p" + String(_i)), _i == ss_page)
+        _i += 1
+    }
+    let _tx = ss_hx + SS_PAGES * 44 + 4
+    let _label = "Take page"
+    if ( ss_screen_stash ) { _label = "Take tracked" }
+    SsDrawButton(_tx, ss_hy, _tx + 128, ss_hy + 40, _label, (_hb == "take") and (_dragging == false), false)
+    let _sx2 = ss_px2 - 56
+    let _st = SsStatusText()
+    if ( _st != "" ) {
+        SsFont(ss_font_s)
+        let _sx1 = _tx + 134
+        DrawText(_sx2, ss_hy + 20, _st, "#C9C2B0", 1, SsFitScale(_st, Max(8, _sx2 - _sx1)), fa_right, fa_middle)
+        DrawResetFont()
+    }
+    SsDrawGrid()
+    let _cell = SsCellAt(_mx, _my)
+    if ( _gdrag != undefined ) {
+        -- the game's own drag over the page: show where the item would go
+        if ( (_cell != undefined) and ss_view_ok ) {
+            let _item = StructGet(StructGet(_gdrag, "loot"), "item")
+            if ( SsItemOk(_item) ) {
+                let _sz = ItemGetSize(_item)
+                if ( IsArray(_sz) ) {
+                    let _t = SsDropCell(_sz[0], _sz[1], _mx, _my)
+                    let _fits = SsDragOk(_gdrag) and (SsViewFits(ss_page, _t[0], _t[1], _sz[0], _sz[1], -1) or SsViewStackFor(StructGet(_gdrag, "loot"), ss_page, _t[0], _t[1], _sz[0], _sz[1]))
+                    SsDrawGhost(_item, _t[0], _t[1], _sz[0], _sz[1], _fits)
+                }
+            }
+        }
+    } else if ( ss_mydrag and (ss_press_u != -1) ) {
+        let _e = SsViewEntry(ss_page, ss_press_u)
+        if ( _e != undefined ) {
+            let _ex = ss_gx + _e[4] * ss_c
+            let _ey = ss_gy + _e[5] * ss_c
+            DrawRectangle(_ex, _ey, _ex + _e[6] * ss_c, _ey + _e[7] * ss_c, "#000000", 0.5, false)
+            if ( _cell != undefined ) {
+                let _x = Clamp(_cell[0] - ss_grab_cx, 0, SS_COLS - _e[6])
+                let _y = Clamp(_cell[1] - ss_grab_cy, 0, SS_ROWS - _e[7])
+                SsDrawGhost(_e[1], _x, _y, _e[6], _e[7], SsViewFits(ss_page, _x, _y, _e[6], _e[7], _e[0]))
+            } else if ( SsItemOk(_e[1]) ) {
+                let _spr = ItemGetSprite(_e[1], "inventory")
+                if ( _spr != -1 ) {
+                    DrawSpriteStretchedExt(_spr, 0, _mx - ss_grab_cx * ss_c - ss_c / 2, _my - ss_grab_cy * ss_c - ss_c / 2, _e[6] * ss_c, _e[7] * ss_c, 16777215, 0.75)
+                }
+            }
+        }
+    } else if ( (_cell != undefined) and ss_view_ok ) {
+        let _e = SsViewAt(ss_page, _cell[0], _cell[1])
+        if ( _e != undefined ) {
+            let _ex = ss_gx + _e[4] * ss_c
+            let _ey = ss_gy + _e[5] * ss_c
+            DrawRectangle(_ex, _ey, _ex + _e[6] * ss_c, _ey + _e[7] * ss_c, "#E5C130", 1, true)
+            ss_tip_e = _e
+        }
+    }
+    if ( ss_view_ok == false ) {
+        DrawResetFont()
+        DrawText(ss_gx + ss_gw / 2, ss_gy + ss_gh / 2, "Waiting for the host's shared stash...", "#C9C2B0", 1, SsFitScale("Waiting for the host's shared stash...", ss_gw - 24), fa_center, fa_middle)
+    }
+    if ( ss_msg_t > 0 ) {
+        let _y2 = ss_gy + ss_gh
+        DrawRectangle(ss_gx, _y2 - 34, ss_gx + ss_gw, _y2, "#000000", 0.82, false)
+        DrawResetFont()
+        DrawText(ss_gx + ss_gw / 2, _y2 - 17, ss_msg, "#F2E6C8", 1, SsFitScale(ss_msg, ss_gw - 16), fa_center, fa_middle)
+    }
+    return undefined
+}
+
+SsDrawTab = func(_hover, _open, _gdrag) {
+    let _frm = 0
+    if ( _open ) { _frm = 1 }
+    DrawSpriteStretched(ss_spr_tab, _frm, ss_tx1, ss_ty1, ss_tx2 - ss_tx1, ss_ty2 - ss_ty1)
+    if ( _hover and (_gdrag != undefined) ) {
+        let _col0 = "#8C3A3A"
+        if ( SsDragOk(_gdrag) ) { _col0 = "#5E8C4A" }
+        DrawRectangle(ss_tx1, ss_ty1, ss_tx2, ss_ty2, _col0, 0.45, false)
+    }
+    let _col = "#ECE6D8"
+    if ( _open ) { _col = "#FFD24A" }
+    SsFont(ss_font_s)
+    DrawText(Floor((ss_tx1 + ss_tx2) / 2), Floor((ss_ty1 + ss_ty2) / 2), "Shared", _col, 1, SsFitScale("Shared", ss_tx2 - ss_tx1 - 8), fa_center, fa_middle)
+    DrawResetFont()
+    if ( ss_ready ) {
+        if ( ArrayLength(ss_journal) > 0 ) { DrawCircle(ss_tx2 - 8, ss_ty1 + 8, 4, "#E5C130", 1, false) }
+    }
+    return undefined
+}
+
+-- ---------------------------------------------------------------- input on the panel
+SsPressPanel = func(_mx, _my) {
+    ss_down_btn = SsButtonAt(_mx, _my)
+    if ( ss_view_ok == false ) { return undefined }
+    let _cell = SsCellAt(_mx, _my)
+    if ( _cell == undefined ) { return undefined }
+    let _e = SsViewAt(ss_page, _cell[0], _cell[1])
+    if ( _e == undefined ) { return undefined }
+    if ( _e[8] == "h" ) {
+        SsSay("Another player is taking that item.")
+        return undefined
+    }
+    if ( SsPendingFor(_e[0], StructGet(ss_meta, "lid")) ) { return undefined }
+    ss_press_u = _e[0]
+    ss_grab_cx = _cell[0] - _e[4]
+    ss_grab_cy = _cell[1] - _e[5]
+    ss_mydrag = false
+    return undefined
+}
+
+SsReleaseDrag = func(_mx, _my) {
+    let _u = ss_press_u
+    let _pb = SsPageAt(_mx, _my)
+    if ( _pb >= 0 ) {
+        if ( _pb != ss_page ) { SsQueueMove(_u, _pb, -1, -1) }
+        return undefined
+    }
+    let _cell = SsCellAt(_mx, _my)
+    if ( _cell == undefined ) { return undefined }
+    let _e = SsViewEntry(ss_page, _u)
+    if ( _e == undefined ) { return undefined }
+    let _x = Clamp(_cell[0] - ss_grab_cx, 0, SS_COLS - _e[6])
+    let _y = Clamp(_cell[1] - ss_grab_cy, 0, SS_ROWS - _e[7])
+    if ( (_x == _e[4]) and (_y == _e[5]) ) { return undefined }
+    if ( SsViewFits(ss_page, _x, _y, _e[6], _e[7], _u) == false ) {
+        SsSay("No room there.")
+        return undefined
+    }
+    SsQueueMove(_u, ss_page, _x, _y)
+    return undefined
+}
+
+SsClickButton = func(_b) {
+    if ( _b == "take" ) {
+        if ( ss_screen_stash ) {
+            SsTakeTracked()
+        } else {
+            SsTakePage()
+        }
+        return undefined
+    }
+    let _p = 0
+    while ( _p < SS_PAGES ) {
+        if ( _b == ("p" + String(_p)) ) {
+            ss_page = _p
+            ss_cache_dirty = true
+        }
+        _p += 1
+    }
+    return undefined
+}
+
+-- ---------------------------------------------------------------- the timer (2 a second)
+SsTick = func() {
+    ss_tick += 1
+    ss_sends = 0
+    if ( SsCanUseData() == false ) {
+        SsForgetSave()
+        return undefined
+    }
+    if ( ss_wait > 0 ) { ss_wait -= 1 }
+    if ( ss_busy ) {
+        ss_busy_ticks += 1
+        if ( ss_busy_ticks > 40 ) {
+            -- the game answers every call within 10 s; this only guards against a lost callback
+            SsLog("no answer in 20 s: trying again")
+            ss_busy = false
+            ss_confirm_tried = ""
+            SsBackoff()
+        }
+    }
+    if ( (ss_led == undefined) and SsCanUseData() ) {
+        if ( SsLoadLedger() ) { ss_need_publish = true }
+    }
+    if ( ss_need_publish ) {
+        SsPublish(true)
+    } else if ( ss_retry_pages ) {
+        SsPublish(false)
+    }
+    if ( (ss_tick % 10) == 0 ) { SsGiveBacks() }
+    if ( (ss_tick % 2) == 0 ) { SsAutoSupply() }
+    SsDropOldKey()
+    SsPump()
+    return undefined
+}
+
+-- ---------------------------------------------------------------- setup
+ss_font_s = FontLoad("fonts/boldpixels.ttf", 16)
+ss_font_m = FontLoad("fonts/boldpixels.ttf", 20)
+ss_spr_btn = SpriteGet("s_ui_button")
+ss_spr_dark = SpriteGet("s_ui_button_dark")
+ss_spr_tab = SpriteGet("s_ui_tab")
+LanguageAddStrings("english", "lang/english.csv")
+ItemActionAdd(SS_ACTION, "*")
+
+-- The v1.2.0 test build gave a "shared stash key". It stays a known item (a save that holds one
+-- loads as before) and leaves the bag in the hideout (SsDropOldKey).
+if ( ItemExists(SS_OLD_KEY) == false ) { ItemCreate(SS_OLD_KEY, "none") }
+ItemSetName(SS_OLD_KEY, "Old shared stash key")
+ItemSetDescription(SS_OLD_KEY, "Left by a test version of the Shared Stash mod. It opens nothing; it leaves your bag in the hideout.")
+ItemSetWeight(SS_OLD_KEY, 0)
+ItemSetPriceValue(SS_OLD_KEY, 0)
+ItemSetStackLimit(SS_OLD_KEY, 1)
+SpriteLoad("shared_stash_coop_key", "sprites/key.png")
+ItemSetSpriteInventory(SS_OLD_KEY, "shared_stash_coop_key")
+
+-- Every item's tooltip (bench, trader, bag, stash) says how many the shared stash holds.
+FilterAssignFunction("item_tooltip_lines", func(_lines, _loot) {
+    if ( IsStruct(_loot) ) {
+        let _n = SsSharedCount(StructGet(_loot, "item"))
+        if ( _n > 0 ) { ArrayPush(_lines, "In shared stash: " + String(_n)) }
+    }
+    return _lines
+})
+
+CoopHandleCall("op", func(_from, _args) {
+    return SsHandleOp(_from, _args)
+})
+
+-- The game's inventory screen takes every press, also one on a mod's panel: a press on the
+-- shared page would pick up the personal-stash item drawn under it (in-game log, v1.1.1;
+-- PlayerSetInputLocked and MouseOverModUi don't stop it). So the shared page is shown only over a
+-- stash page with nothing on it: a press there finds nothing of the game's to pick up.
+-- 1: the shown stash page is empty; 0: it holds an item; -1: not known yet (no page drawn lately).
+SsShownPageState = func() {
+    if ( (ss_screen_stash == false) or (ss_spage_ttl <= 0) or (ss_spage < 0) ) { return -1 }
+    if ( (ss_frame - ss_hover_stash) <= 2 ) { return 0 }
+    let _items = StashGetPage(ss_spage)
+    if ( IsArray(_items) == false ) { return -1 }
+    if ( ArrayLength(_items) > 0 ) { return 0 }
+    return 1
+}
+
+-- The first empty stash page (counted from 1), or 0 when every page holds something.
+SsEmptyStashPage = func() {
+    let _n = StashPageCount()
+    if ( IsNumber(_n) == false ) { return 0 }
+    let _p = 0
+    while ( _p < _n ) {
+        let _items = StashGetPage(_p)
+        if ( IsArray(_items) ) {
+            if ( ArrayLength(_items) == 0 ) { return _p + 1 }
+        }
+        _p += 1
+    }
+    return 0
+}
+
+SsNeedEmptyPage = func() {
+    let _e = SsEmptyStashPage()
+    if ( _e > 0 ) {
+        SsSay("The shared stash opens over an empty stash page: open page " + String(_e) + ", then Shared.")
+    } else {
+        SsSay("The shared stash opens over an empty stash page: empty one of your stash pages first.")
+    }
+    return undefined
+}
+
+-- The leftover key of the v1.2.0 test build leaves the bag (it opens nothing now).
+SsDropOldKey = func() {
+    if ( ss_oldkey_scan == false ) { return undefined }
+    if ( (GameIsInHub() == false) or InventoryIsOpen() ) { return undefined }
+    ss_oldkey_scan = false
+    let _items = InventoryGetItems()
+    if ( IsArray(_items) == false ) { return undefined }
+    let _i = 0
+    while ( _i < ArrayLength(_items) ) {
+        let _l = _items[_i]
+        if ( IsStruct(_l) ) {
+            if ( StructGet(_l, "item") == SS_OLD_KEY ) {
+                if ( InventoryRemove(_l) ) { SsLog("removed the old shared stash key from the bag") }
+            }
+        }
+        _i += 1
+    }
+    -- one on a stash page stays there (a page is only ever rewritten whole): say where it is
+    let _n = StashPageCount()
+    if ( IsNumber(_n) == false ) { return undefined }
+    let _p = 0
+    let _found = -1
+    while ( (_p < _n) and (_found < 0) ) {
+        let _pg = StashGetPage(_p)
+        if ( IsArray(_pg) ) {
+            let _j = 0
+            while ( _j < ArrayLength(_pg) ) {
+                if ( IsStruct(_pg[_j]) ) {
+                    if ( StructGet(_pg[_j], "item") == SS_OLD_KEY ) { _found = _p }
+                }
+                _j += 1
+            }
+        }
+        _p += 1
+    }
+    if ( _found >= 0 ) {
+        let _t = "An old shared stash key is on stash page " + String(_found + 1) + ": move it to your bag and it goes on your next visit to the hideout."
+        SsLog(_t)
+        CoopNotice(_t, 3)
+    }
+    return undefined
+}
+
+EventAssignFunction("draw_gui", func() {
+    ss_frame += 1
+    if ( ss_anchor_ttl > 0 ) { ss_anchor_ttl -= 1 }
+    if ( ss_spage_ttl > 0 ) { ss_spage_ttl -= 1 }
+    if ( ss_msg_t > 0 ) { ss_msg_t -= 1 }
+    -- only beside the hideout stash: on a trader's screen the panel would lie over the stock
+    let _shown = false
+    if ( InventoryIsOpen() ) {
+        if ( GameIsInHub() and StashIsOpen() ) { _shown = true }
+    }
+    if ( _shown == false ) {
+        ss_vis = false
+        ss_lock_was = false
+        ss_shown_open = false
+        ss_press_u = -1
+        ss_mydrag = false
+        ss_down_btn = ""
+        -- a press made before the screen closed is not the one that begins a drag on the next
+        ss_down_in = false
+        ss_down_b = ""
+        ss_gdrag_on = false
+        return undefined
+    }
+    let _was_vis = ss_vis
+    ss_vis = true
+    let _stash = StashIsOpen()
+    if ( _stash != ss_screen_stash ) { ss_cache_dirty = true }
+    ss_screen_stash = _stash
+    SsGeom()
+    if ( SsViewNeedsRefresh() ) { SsRefreshView() }
+    let _open = SsIsOpen()
+    if ( _open ) {
+        let _st = SsShownPageState()
+        if ( _st == 0 ) {
+            -- an item is on the stash page under the panel (a page picked with an item on it, or a
+            -- shift-click from the bag): the panel goes, so that item can't be picked up through it
+            SsSetOpen(false)
+            _open = false
+            ss_down_btn = ""
+            SsSay("The shared stash closed: it shows only over an empty stash page.")
+            if ( SS_PROBE ) { SsLog("probe: closed the panel (stash page " + String(ss_spage + 1) + " is not empty)") }
+        } else if ( _st != 1 ) {
+            -- the page isn't known this frame: no panel (nothing of ours to press) until it is,
+            -- and a press made on it before is dropped
+            _open = false
+            ss_press_u = -1
+            ss_mydrag = false
+            ss_down_btn = ""
+        }
+    }
+    let _mx = MouseGuiX()
+    let _my = MouseGuiY()
+    let _held = MouseCheckButton(mb_left)
+    let _rheld = MouseCheckButton(mb_right)
+    -- a button already held when the screen opens is no press of ours
+    if ( _was_vis == false ) {
+        ss_prev_held = _held
+        ss_prev_rheld = _rheld
+    }
+    let _down = _held and (ss_prev_held == false)
+    let _up = (_held == false) and ss_prev_held
+    let _rdown = _rheld and (ss_prev_rheld == false)
+    ss_prev_held = _held
+    ss_prev_rheld = _rheld
+    -- a window closed by this very press may have let go already (its mod drew first): the frame before
+    -- counts too
+    let _lock = SsOtherWindow()
+    let _theirs = _lock or ss_lock_was
+    ss_lock_was = _lock
+    if ( _down or _rdown ) {
+        if ( _theirs ) {
+            -- pressed in another mod's window over the page: not ours
+            _down = false
+            _rdown = false
+            ss_down_in = false
+            ss_down_btn = ""
+        }
+    }
+    let _gdrag = ItemDragGet()
+    let _over_tab = SsIn(_mx, _my, ss_tx1, ss_ty1, ss_tx2, ss_ty2)
+    let _over_panel = false
+    let _over_sort = SsIn(_mx, _my, ss_sort_x1, ss_sort_y1, ss_sort_x2, ss_sort_y2)
+    if ( _open ) { _over_panel = SsOnPanel(_mx, _my) }
+    if ( _over_tab or _over_panel ) { MouseOverModUi(true) }
+    -- the stash's Sort button is the game's: its menu opens beside it, so the panel makes way
+    if ( (_down or _rdown) and _open and _over_sort ) {
+        SsSetOpen(false)
+        _open = false
+    }
+
+    if ( SS_PROBE and (_down or _rdown) and (_over_tab or _over_panel) ) {
+        let _btn = "left"
+        if ( _rdown and (_down == false) ) { _btn = "right" }
+        SsLog("probe: " + _btn + " press on the panel at " + String(Floor(_mx)) + "," + String(Floor(_my)) + " (stash page " + String(ss_spage + 1) + ")")
+    }
+    if ( _down ) {
+        ss_down_in = _over_tab or _over_panel
+        ss_down_x = _mx
+        ss_down_y = _my
+        ss_down_btn = ""
+        ss_down_b = SsShownB()
+    }
+    if ( _down ) {
+        -- a press on the panel is ours, even if the game also picks up an item hidden under it
+        if ( _over_panel and ss_shown_open and ((_gdrag == undefined) or (ss_gdrag_on == false)) ) { SsPressPanel(_mx, _my) }
+    }
+    -- picking one of the game's own page tabs (or right-clicking one: its icon picker opens
+    -- beside it) shows the stash again
+    if ( (_down or _rdown) and _open and (_over_tab == false) ) {
+        if ( SsIn(_mx, _my, ss_vx1, ss_vy1, ss_vx2, ss_vy2) ) {
+            SsSetOpen(false)
+            _open = false
+            _over_panel = false
+        }
+    }
+
+    -- A drag of the game's own: remember whether it began on our panel. An item the game picked
+    -- up from under the panel is not put in (the game puts it back), and our own press goes on.
+    if ( _gdrag != undefined ) {
+        if ( ss_gdrag_on == false ) {
+            ss_gdrag_on = true
+            ss_gdrag_from_panel = ss_down_in
+        }
+        ss_gdrag_keep = 15
+        -- the game is dragging one of its items: no press of ours goes on. One it picked up from
+        -- under the panel means the page wasn't empty after all: the panel goes too.
+        ss_press_u = -1
+        ss_mydrag = false
+        if ( ss_gdrag_from_panel and _open ) {
+            SsSetOpen(false)
+            _open = false
+            _over_panel = false
+            if ( SS_PROBE ) { SsLog("probe: the game began a drag on the panel: closed it") }
+        }
+    } else {
+        ss_gdrag_on = false
+        if ( ss_gdrag_keep > 0 ) {
+            ss_gdrag_keep -= 1
+            if ( ss_gdrag_keep == 0 ) {
+                ss_gdrag_from_panel = false
+            }
+        }
+    }
+    let _foreign = _gdrag
+    if ( ss_gdrag_from_panel ) { _foreign = undefined }
+    -- A drag the game began under the panel (the hold above did not stop it): until it ends the
+    -- whole screen counts as our panel, so wherever it is let go the game puts the item back
+    -- (item_dropped_on_mod_ui: "The game has already put the item back where it was"), and the
+    -- drop is not taken as a deposit (see there).
+    if ( (_gdrag != undefined) and ss_gdrag_from_panel ) {
+        MouseOverModUi(true)
+        if ( SS_PROBE and (ss_probe_drag == false) ) {
+            ss_probe_drag = true
+            let _gl = StructGet(_gdrag, "loot")
+            let _gi = undefined
+            if ( IsStruct(_gl) ) { _gi = StructGet(_gl, "item") }
+            SsLog("probe: the game picked up " + String(_gi) + " from " + String(StructGet(_gdrag, "from")) + " under the panel")
+        }
+    }
+    if ( ss_probe_drag and ((_gdrag == undefined) or _up) ) {
+        ss_probe_drag = false
+        if ( SS_PROBE ) { SsLog("probe: that drag ended at " + String(Floor(_mx)) + "," + String(Floor(_my)) + " (the game should put it back)") }
+    }
+
+    if ( (ss_press_u != -1) and (ss_mydrag == false) ) {
+        if ( PointDistance(ss_down_x, ss_down_y, _mx, _my) > 8 ) { ss_mydrag = true }
+    }
+    if ( _up ) {
+        if ( (_foreign == undefined) and ss_down_in ) {
+            if ( _over_tab and SsIn(ss_down_x, ss_down_y, ss_tx1, ss_ty1, ss_tx2, ss_ty2) ) {
+                if ( SsIsOpen() ) {
+                    SsSetOpen(false)
+                } else {
+                    let _st2 = SsShownPageState()
+                    if ( _st2 == 1 ) {
+                        SsSetOpen(true)
+                    } else if ( _st2 == 0 ) {
+                        SsNeedEmptyPage()
+                    }
+                }
+                _open = SsIsOpen()
+                if ( _open ) {
+                    if ( SsShownPageState() != 1 ) { _open = false }
+                }
+            } else if ( ss_press_u != -1 ) {
+                if ( ss_mydrag ) {
+                    SsReleaseDrag(_mx, _my)
+                } else if ( SsUnder(_mx, _my) == ss_press_u ) {
+                    SsWithdraw(ss_press_u)
+                }
+            } else if ( _over_panel ) {
+                let _b = SsButtonAt(_mx, _my)
+                if ( (_b != "") and (_b == ss_down_btn) ) { SsClickButton(_b) }
+            }
+        }
+        ss_press_u = -1
+        ss_mydrag = false
+    }
+
+    -- The game draws an item's tooltip beside the item, and this panel is drawn over the game's
+    -- screens: while the pointer is on one of the game's items whose tooltip would land on the
+    -- panel, the panel steps aside.
+    let _aside = false
+    if ( _open and (_over_panel == false) and (_over_tab == false) and (_gdrag == undefined) and (ss_press_u == -1) ) {
+        if ( (ss_frame - ss_hover_frame) <= 2 ) {
+            -- the item reaches at least to the pointer (an item laid out to sell may be reported as
+            -- the bag's)
+            let _r = Max(ss_hover_r, _mx)
+            if ( _r + SS_TIP_W > ss_px1 ) { _aside = true }
+        }
+    }
+
+    ss_tip_e = undefined
+    ss_shown_open = _open and (_aside == false)
+    if ( _open and (_aside == false) ) { SsDrawPanel(_mx, _my, _over_panel, _foreign) }
+    SsDrawTab(_over_tab, _open, _foreign)
+    if ( (ss_tip_e != undefined) and (_foreign == undefined) and (ss_mydrag == false) ) { SsDrawTip(_mx, _my, ss_tip_e) }
+    return undefined
+})
+
+EventAssignFunction("inventory_item_hover", func(_loot, _where) {
+    ss_hover_frame = ss_frame
+    if ( _where == "stash" ) { ss_hover_stash = ss_frame }
+    ss_hover_r = -1
+    if ( _where == "player inventory" ) {
+        let _sz = undefined
+        if ( SsItemOk(StructGet(_loot, "item")) ) { _sz = ItemGetSize(_loot.item) }
+        if ( IsArray(_sz) and IsNumber(StructGet(_loot, "x")) ) {
+            let _w = _sz[0]
+            if ( SsInt(StructGet(_loot, "rotation"), 0) != 0 ) { _w = _sz[1] }
+            ss_hover_r = SS_BAG_X + (_loot.x + _w) * 64
+        }
+    }
+    return undefined
+})
+
+EventAssignFunction("stash_page_draw", func(_page, _x1, _y1, _x2, _y2) {
+    if ( IsNumber(_page) ) {
+        ss_spage = _page
+        ss_spage_ttl = 3
+    }
+    if ( IsNumber(_x1) and IsNumber(_y1) ) {
+        ss_anchor_x = _x1
+        ss_anchor_y = _y1
+        ss_anchor_ttl = 3
+    }
+    return undefined
+})
+
+EventAssignFunction("item_dropped_on_mod_ui", func(_loot, _from, _gx, _gy) {
+    -- every mod gets this event: act only on drops on our own tab or panel
+    if ( ss_vis == false ) { return undefined }
+    -- the press that began this drag decides, even if no frame showed the drag: one on the panel
+    -- (an item the game picked up from under it is not put in), or one made while another stash
+    -- was shown
+    if ( ss_gdrag_from_panel or ss_down_in ) { return undefined }
+    if ( ss_down_b != SsShownB() ) {
+        SsSay("The shared stash changed: drop the item again.")
+        return undefined
+    }
+    if ( SsIn(_gx, _gy, ss_tx1, ss_ty1, ss_tx2, ss_ty2) ) {
+        SsDeposit(_loot, ss_page, -1, -1)
+        return undefined
+    }
+    -- the panel itself: only if it was shown (over an empty stash page) in the last frame
+    if ( ss_shown_open == false ) { return undefined }
+    if ( SsOnPanel(_gx, _gy) == false ) { return undefined }
+    let _pb = SsPageAt(_gx, _gy)
+    if ( _pb >= 0 ) {
+        SsDeposit(_loot, _pb, -1, -1)
+        return undefined
+    }
+    if ( SsIn(_gx, _gy, ss_gx, ss_gy, ss_gx + ss_gw, ss_gy + ss_gh) ) {
+        let _x = -1
+        let _y = -1
+        let _item = StructGet(_loot, "item")
+        if ( SsItemOk(_item) ) {
+            let _sz = ItemGetSize(_item)
+            if ( IsArray(_sz) ) {
+                let _t = SsDropCell(_sz[0], _sz[1], _gx, _gy)
+                _x = _t[0]
+                _y = _t[1]
+            }
+        }
+        SsDeposit(_loot, ss_page, _x, _y)
+        return undefined
+    }
+    if ( SsIn(_gx, _gy, ss_px1, ss_py1, ss_px2, ss_py2) ) { SsDeposit(_loot, ss_page, -1, -1) }
+    return undefined
+})
+
+EventAssignFunction("item_action", func(_loot, _action) {
+    if ( _action == SS_ACTION ) { SsDeposit(_loot, ss_page, -1, -1) }
+    return undefined
+})
+
+EventAssignFunction("enter_hub", func() {
+    -- a save may have been loaded: forget what was read from the previous one
+    SsAutoReset()
+    ss_ready = false
+    ss_led = undefined
+    ss_sync_lid = ""
+    ss_view_dirty = true
+    ss_open_stash = false
+    ss_open_other = false
+    ss_oldkey_scan = true
+    ItemActionAdd(SS_ACTION, "*")
+    SsLoadClient()
+    if ( SsLoadLedger() ) { SsPublish(true) }
+    SsGiveBacks()
+    SsPump()
+    return undefined
+})
+
+EventAssignFunction("map_generated", func(_area_id, _generator, _is_authority) {
+    if ( GameIsInHub() == false ) { ItemActionRemove(SS_ACTION, "*") }
+    return undefined
+})
+
+EventAssignFunction("coop_session_started", func(_is_host) {
+    ss_need_confirm = false
+    ss_host_b = ""
+    ss_sync_lid = ""
+    ss_view_dirty = true
+    if ( _is_host ) {
+        if ( SsLoadLedger() ) {
+            SsPublish(true)
+        } else {
+            -- hosting from the menu: what an earlier save shared must not be shown to the guests;
+            -- the save's own stash is shared when it is loaded (enter_hub)
+            SsUnpublish()
+        }
+    }
+    return undefined
+})
+
+-- A mod's game mode with host migration: another player runs the session now, and its stash is
+-- the shared one (Mod API 5, Host Migration).
+EventAssignFunction("coop_host_changed", func(_is_host, _host_slot) {
+    ss_sync_lid = ""
+    ss_view_dirty = true
+    -- a press made on the old stash is not for the new one (where the press began still counts:
+    -- an item the game picks up from under the panel is not put in)
+    ss_press_u = -1
+    ss_mydrag = false
+    ss_down_btn = ""
+    ss_host_gen += 1
+    ss_host_b = ""
+    ss_confirm_tried = ""
+    ss_need_confirm = (_is_host == false)
+    if ( _is_host ) {
+        if ( SsLoadLedger() ) {
+            SsPublish(true)
+        } else {
+            SsUnpublish()
+        }
+    }
+    return undefined
+})
+
+EventAssignFunction("coop_session_ended", func(_status) {
+    -- shared state is cleared after this event: publish again from the timer
+    ss_need_confirm = false
+    ss_host_b = ""
+    ss_sync_lid = ""
+    ss_view_dirty = true
+    ss_need_publish = true
+    return undefined
+})
+
+EventAssignFunction("coop_state_changed", func(_key, _old, _new) {
+    if ( IsString(_key) ) {
+        if ( StringStartsWith(_key, SS_ID + ":p") ) {
+            let _p = StringToNumber(StringCopy(_key, StringLength(SS_ID) + 3, 4), -1)
+            if ( (_p >= 0) and (_p < SS_PAGES) and (_p == Floor(_p)) ) { ss_page_stale[_p] = true }
+            ss_view_stale = true
+        } else if ( StringStartsWith(_key, SS_ID + ":") ) {
+            ss_view_stale = true
+        }
+    }
+    return undefined
+})
+
+EventAssignFunction("mod_unload", func() {
+    if ( ss_timer != undefined ) { TimerCancel(ss_timer) }
+    return undefined
+})
+
+ss_timer = TimerCreate(0.5, func(_h) {
+    SsTick()
+    return undefined
+}, true)
+
+SsLog("loaded " + SS_VERSION)

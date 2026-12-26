@@ -1,0 +1,892 @@
+-- Quick Stack, ZERO Sievert Mod API 5. Personal stash only, on the local player's machine.
+if ( ModApiGetVersion() < 5 ) {
+    ShowMessage("Quick Stack requires ZERO Sievert Mod API 5.")
+    return undefined
+}
+
+QK_KEY = vk_f10
+-- The saved grid in __MODS5_StashSetPage is 8 x 11, in 16-pixel cells (not GUI pixels).
+-- The inventory screen saves positions half a pixel off it (64.5), StashSetPage on it (64).
+QK_COLS = 8
+QK_ROWS = 11
+QK_CELL = 16
+-- Sell from Stash can restore the bag on draw two and write its pages on draw three.
+QK_SETTLE = 3
+-- The game's containers (scrap boxes, ammo packs, ...) take any amount. The one bound in its code
+-- is the 99999 it cuts to when something is taken out (loot_decrement_container_amount).
+QK_BOX_MAX = 99999
+-- "Keep in bag": the player's mark on a stack, and the padlock that shows it. Both are the item's own data.
+QK_KEEP = "quick_stack_keep"
+QK_BADGE = "__r3b"         -- where the game keeps LootSetBadge's badges in an item's data
+QK_KEEP_ACTION = "Keep in bag on/off"
+-- "corean" is the language of the Vanilla Korean Translation Revision mod.
+QkKorean = func() { return ArrayContains(["korean", "corean"], LanguageGetCurrent()) }
+if ( QkKorean() ) { QK_KEEP_ACTION = "가방에 남기기 켜기/끄기" }
+qk_closed = 0
+qk_down = false
+-- The game's own functions for containers (QkBridge), undefined while they can't be had.
+qk_game = undefined
+qk_asked = false
+-- The transfer in progress, undefined when there is none.
+qk_job = undefined
+
+QkNotice = func(_en, _ko) {
+    ModLog(_en)
+    if ( QkKorean() ) {
+        CoopNotice(_ko, 4)
+    } else {
+        CoopNotice(_en, 4)
+    }
+    return undefined
+}
+
+QkReady = func() {
+    return GameIsInHub() and PlayerExists() and !InventoryIsOpen()
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Containers
+--
+-- StashSetPage cuts what a container holds to one stack of that item. So a tab with a container
+-- never goes through it: its stored rows are changed in place, as the game's own code does
+-- (inventory_and_stash_remove_item, loot_action_container_collect): db_read_ext hands out the
+-- stored array itself, and db_force_save_soft has the game save it. Nothing on the tab is rebuilt,
+-- so guns, cooked food and other mods' data beside the container stay as they are.
+-- The functions come through the game's undocumented GML interface, as in Quality of Life.
+-- Without them a tab with a filled container is protected, as before.
+-- ---------------------------------------------------------------------------------------------
+QkBridge = func() {
+    if ( qk_asked ) { return undefined }
+    qk_asked = true
+    qk_game = QkGameFunctions()
+    if ( qk_game == undefined ) { ModLog("The game's container functions were not found: tabs with filled containers are skipped.") }
+    return undefined
+}
+
+QkOwner = func(_registry) {
+    if ( !IsStruct(_registry) ) { return undefined }
+    let _names = StructGetNames(_registry)
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        let _entry = StructGet(_registry, _names[_i])
+        _i += 1
+        if ( !IsStruct(_entry) ) { continue }
+        let _events = StructGet(_entry, "event_functions")
+        if ( !IsStruct(_events) ) { continue }
+        if ( (StructGet(_events, "enter_hub") == QkEnterHub) and (StructGet(_entry, "enabled") != false) ) { return _entry }
+    }
+    return undefined
+}
+
+QkGameFunctions = func() {
+    if ( !StructExists(-(5), "Mods_Data") ) { return undefined }
+    if ( !StructExists(-(5), "__katspeak_get_gml_interface") ) { return undefined }
+    -- ScriptGet reads the current context's scripts: point it at the globals for a moment. The
+    -- game puts the context back when this callback returns.
+    StructSet(-(5), "__Mods_Context_Current", { scripts : -(5), mod_id : "quick_stack", mod_name : "Quick Stack" })
+    let _registry = ScriptGet("Mods_Data")
+    let _factory = ScriptGet("__katspeak_get_gml_interface")
+    let _owner = QkOwner(_registry)
+    if ( _owner == undefined ) { return undefined }
+    StructSet(-(5), "__Mods_Context_Current", _owner)
+    -- The factory reads two globals this build may not define.
+    let _had3 = StructExists(-(5), "is_vec3")
+    let _had4 = StructExists(-(5), "is_vec4")
+    if ( !_had3 ) { StructSet(-(5), "is_vec3", 0) }
+    if ( !_had4 ) { StructSet(-(5), "is_vec4", 0) }
+    let _api = undefined
+    if ( _factory != undefined ) { _api = _factory() }
+    if ( !_had3 ) { StructRemove(-(5), "is_vec3") }
+    if ( !_had4 ) { StructRemove(-(5), "is_vec4") }
+    if ( !IsStruct(_api) ) { return undefined }
+    let _needs = ["variable_global_get", "asset_get_index", "method", "is_method"]
+    let _i = 0
+    while ( _i < ArrayLength(_needs) ) {
+        if ( StructGet(_api, _needs[_i]) == undefined ) { return undefined }
+        _i += 1
+    }
+    let _out = {}
+    let _fns = ["item_container_get_item_id", "db_read_ext", "db_force_save_soft"]
+    _i = 0
+    while ( _i < ArrayLength(_fns) ) {
+        -- Functions are kept as globals; else through the asset index.
+        let _f = _api.variable_global_get(_fns[_i])
+        if ( !_api.is_method(_f) ) {
+            let _at = _api.asset_get_index("gml_Script_" + _fns[_i])
+            if ( _at < 0 ) { return undefined }
+            _f = _api.method(-(5), _at)
+        }
+        StructSet(_out, _fns[_i], _f)
+        _i += 1
+    }
+    return _out
+}
+
+QkIsBox = func(_id) {
+    if ( !IsString(_id) ) { return false }
+    if ( !ItemExists(_id) ) { return false }
+    return ItemGetCategory(_id) == "container"
+}
+
+-- The item a container holds, undefined when it can't be told.
+QkHeld = func(_id) {
+    let _f = StructGet(qk_game, "item_container_get_item_id")
+    let _held = _f(_id)
+    if ( !IsString(_held) ) { return undefined }
+    if ( !ItemExists(_held) ) { return undefined }
+    return _held
+}
+
+QkAmount = func(_l) {
+    let _n = StructGet(_l, "container_amount")
+    if ( _n == undefined ) { return 0 }
+    return _n
+}
+
+-- Bring the stored tab to _items: a page copy with changed counts, and rows added (a deposit) or
+-- left out (its undo) at the end. Every row is matched before anything is touched.
+QkLiveSet = func(_num, _items) {
+    let _read = StructGet(qk_game, "db_read_ext")
+    let _save = StructGet(qk_game, "db_force_save_soft")
+    let _all = _read("chest", "chest_" + String(_num), "items", [])
+    if ( !IsArray(_all) ) { return false }
+    -- StashGetPage leaves out rows the game has emptied; so does this.
+    let _rows = []
+    let _i = 0
+    while ( _i < ArrayLength(_all) ) {
+        let _l = _all[_i]
+        _i += 1
+        if ( !IsStruct(_l) ) { continue }
+        if ( StructGet(_l, "quantity") > 0 ) { ArrayPush(_rows, _l) }
+    }
+    let _have = ArrayLength(_rows)
+    let _want = ArrayLength(_items)
+    if ( _have == 0 ) { return false }
+    let _same = Min(_have, _want)
+    _i = 0
+    while ( _i < _same ) {
+        let _a = _rows[_i]
+        let _b = _items[_i]
+        _i += 1
+        if ( (_a.item != _b.item) or (_a.x != _b.x) or (_a.y != _b.y) ) { return false }
+    }
+    -- Rows to take off are ones this mod added: they must still be the last ones stored.
+    let _extra = _have - _want
+    _i = 1
+    while ( _i <= _extra ) {
+        if ( _all[ArrayLength(_all) - _i] != _rows[_have - _i] ) { return false }
+        _i += 1
+    }
+    _i = 0
+    while ( _i < _same ) {
+        let _a = _rows[_i]
+        let _b = _items[_i]
+        _i += 1
+        if ( _a.quantity != _b.quantity ) { _a.quantity = _b.quantity }
+        if ( QkIsBox(_a.item) and (QkAmount(_a) != QkAmount(_b)) ) { _a.container_amount = QkAmount(_b) }
+    }
+    if ( _want > _have ) {
+        -- An emptied row can still sit in the cell a new stack gets. The game's page writer drops
+        -- such rows as well.
+        let _z = ArrayLength(_all) - 1
+        while ( _z >= 0 ) {
+            let _gone = !IsStruct(_all[_z])
+            if ( !_gone ) { _gone = !(StructGet(_all[_z], "quantity") > 0) }
+            if ( _gone ) { ArrayDelete(_all, _z, 1) }
+            _z -= 1
+        }
+    }
+    while ( _i < _want ) {
+        -- A row as the game saves one.
+        let _b = _items[_i]
+        _i += 1
+        ArrayPush(_all, { item : _b.item, quantity : _b.quantity, durability : _b.durability,
+                          x : _b.x, y : _b.y, rotation : _b.rotation, placement : "other inventory",
+                          seen : true, created_from_player : false })
+    }
+    if ( _extra > 0 ) { ArrayDelete(_all, ArrayLength(_all) - _extra, _extra) }
+    _save("chest")
+    return true
+}
+
+-- Write a tab: in place when it has a container, else through the mod API.
+QkWrite = func(_page, _items) {
+    if ( _page.live ) { return QkLiveSet(_page.num, _items) }
+    return StashSetPage(_page.num, _items)
+}
+
+QkWhole = func(_n) {
+    if ( !IsNumber(_n) ) { return false }
+    return (_n >= 0) and (_n == Floor(_n))
+}
+
+-- The game's own rounding, in StashSetPage and class_loot_grid.
+QkCell = func(_v) {
+    return Floor((_v + 1) / QK_CELL)
+}
+
+-- StashSetPage rebuilds *all* entries. It only round-trips plain loot reliably.
+-- A weapon's fire mode, filled containers and foreign fields can change in that rebuild.
+-- Use the plain class_loot / loot_set_from_chest schema and fail closed on extensions.
+-- The rebuild also drops what a trader (min_level, page) and the repair list (crafting_*)
+-- leave on an item. Only a trader's own stock reads the first two, and the game writes
+-- the others again each time it lists repairs.
+QK_FIELDS = ["item", "quantity", "x", "y", "rotation", "durability", "placement",
+             "seen", "created_from_player", "min_level", "page", "mod_data", "container_amount",
+             "crafting_module_id", "crafting_module_level", "crafting_skill_id",
+             "crafting_skill_level", "crafting_items_array", "crafting_item_quantity_array"]
+QkPlain = func(_l) {
+    if ( !IsStruct(_l) ) { return false }
+    let _id = StructGet(_l, "item")
+    if ( !IsString(_id) ) { return false }
+    if ( !ItemExists(_id) ) { return false }
+    let _q = StructGet(_l, "quantity")
+    let _d = StructGet(_l, "durability")
+    if ( !QkWhole(_q) or !IsNumber(_d) ) { return false }
+    if ( (_q < 1) or (_d < 0) or (_d > 100) ) { return false }
+    let _limit = ItemGetStackLimit(_id)
+    if ( !QkWhole(_limit) ) { return false }
+    if ( _q > _limit ) { return false }
+    let _kind = ItemGetCategory(_id)
+    if ( _kind == "weapon" ) { return false }
+    -- Food you cooked feeds you more, by your cooking skill. The rebuild clears its mark.
+    let _own = StructGet(_l, "created_from_player")
+    if ( (_kind == "consumable") and (_own != undefined) and (_own != false) ) { return false }
+    let _amount = StructGet(_l, "container_amount")
+    if ( (_amount != undefined) and (_amount != 0) ) { return false }
+    let _data = StructGet(_l, "mod_data")
+    if ( _data != undefined ) {
+        if ( !IsStruct(_data) ) { return false }
+        -- the rebuild keeps an item's data; only this mod's own mark and the badges are known to be safe
+        let _names = StructGetNames(_data)
+        let _n = 0
+        while ( _n < ArrayLength(_names) ) {
+            if ( (_names[_n] != QK_KEEP) and (_names[_n] != QK_BADGE) ) { return false }
+            _n += 1
+        }
+    }
+    let _keys = StructGetNames(_l)
+    let _i = 0
+    while ( _i < ArrayLength(_keys) ) {
+        -- Quality of Life's Protect leaves its field at false when it is taken off again: nothing to keep.
+        let _off = (_keys[_i] == "fs_scrap_protected") and (StructGet(_l, _keys[_i]) == false)
+        if ( !_off and !ArrayContains(QK_FIELDS, _keys[_i]) ) { return false }
+        _i += 1
+    }
+    return true
+}
+
+-- One stack as text, "" if it isn't plain loot. JsonStringify refuses class_loot
+-- instances, and that is what the bag holds for anything found since the save was loaded.
+-- Stash pages are plain copies, so they can be written whole.
+QkText = func(_l) {
+    if ( !QkPlain(_l) ) { return "" }
+    return JsonStringify([_l.item, _l.quantity, _l.durability, StructGet(_l, "x"), StructGet(_l, "y"),
+                          StructGet(_l, "rotation"), StructGet(_l, "placement")], false)
+}
+
+-- A stack in the bag loses its data when it joins another: only one without any may go. An item once marked
+-- has an empty badge list left.
+QkBare = func(_l) {
+    let _data = StructGet(_l, "mod_data")
+    if ( !IsStruct(_data) ) { return true }
+    if ( StructExists(_data, QK_KEEP) ) { return false }
+    let _badges = StructGet(_data, QK_BADGE)
+    if ( !IsStruct(_badges) ) { return ArrayLength(StructGetNames(_data)) == 0 }
+    return ArrayLength(StructGetNames(_badges)) == 0
+}
+
+QkCandidate = func(_l, _ammo) {
+    if ( !IsStruct(_l) ) { return false }
+    if ( StructGet(_l, "placement") != "player inventory" ) { return false }
+    if ( !IsNumber(StructGet(_l, "x")) or !IsNumber(StructGet(_l, "y")) ) { return false }
+    if ( !QkPlain(_l) ) { return false }
+    if ( !QkBare(_l) ) { return false }
+    let _id = _l.item
+    if ( ItemGetCategory(_id) == "container" ) { return false }
+    if ( ItemIsQuestItem(_id) or ArrayContains(_ammo, _id) ) { return false }
+    let _needs = ItemGetTracked(_id)
+    if ( !IsArray(_needs) ) { return false }
+    let _i = 0
+    while ( _i < ArrayLength(_needs) ) {
+        if ( StructGet(_needs[_i], "kind") == "quest" ) { return false }
+        _i += 1
+    }
+    return true
+}
+
+-- A slot is identified by placement + x/y. Never remove a stale stack if another
+-- mod's item_removed or item_acquired handler touched the next source.
+QkSource = func(_src, _snapshot) {
+    let _bag = InventoryGetItems()
+    let _found = undefined
+    let _i = 0
+    while ( _i < ArrayLength(_bag) ) {
+        let _l = _bag[_i]
+        _i += 1
+        if ( StructGet(_l, "placement") != "player inventory" ) { continue }
+        if ( (StructGet(_l, "x") != _src.x) or (StructGet(_l, "y") != _src.y) ) { continue }
+        if ( _found != undefined ) { return undefined }
+        if ( (_snapshot == "") or (QkText(_l) != _snapshot) ) { return undefined }
+        _found = _l
+    }
+    return _found
+}
+
+-- Occupancy is built only for tabs with matches. No item on a tab is repacked.
+QkRect = func(_grid, _x, _y, _w, _h, _mark) {
+    if ( ((_x + _w) > QK_COLS) or ((_y + _h) > QK_ROWS) ) { return false }
+    let _r = _y
+    while ( _r < (_y + _h) ) {
+        let _c = _x
+        while ( _c < (_x + _w) ) {
+            let _slot = String(_r * QK_COLS + _c)
+            if ( StructExists(_grid, _slot) ) { return false }
+            if ( _mark ) { StructSet(_grid, _slot, true) }
+            _c += 1
+        }
+        _r += 1
+    }
+    return true
+}
+
+QkSize = func(_id) {
+    let _size = ItemGetSize(_id)
+    if ( !IsArray(_size) ) { return undefined }
+    if ( ArrayLength(_size) != 2 ) { return undefined }
+    if ( !QkWhole(_size[0]) or !QkWhole(_size[1]) ) { return undefined }
+    if ( (_size[0] < 1) or (_size[1] < 1) ) { return undefined }
+    return _size
+}
+
+-- _live: the tab is changed in place, so rows a rebuild would harm are fine.
+QkGrid = func(_items, _live) {
+    let _grid = {}
+    let _i = 0
+    while ( _i < ArrayLength(_items) ) {
+        let _l = _items[_i]
+        _i += 1
+        if ( _live ) {
+            if ( !IsStruct(_l) ) { return undefined }
+            if ( !IsString(StructGet(_l, "item")) ) { return undefined }
+            if ( !ItemExists(_l.item) or !QkWhole(StructGet(_l, "quantity")) ) { return undefined }
+            if ( QkIsBox(_l.item) and !QkWhole(QkAmount(_l)) ) { return undefined }
+        } else if ( !QkPlain(_l) ) {
+            return undefined
+        }
+        if ( !IsNumber(StructGet(_l, "x")) or !IsNumber(StructGet(_l, "y")) ) { return undefined }
+        let _x = QkCell(_l.x)
+        let _y = QkCell(_l.y)
+        if ( !QkWhole(_x) or !QkWhole(_y) ) { return undefined }
+        let _rot = StructGet(_l, "rotation")
+        if ( (_rot != 0) and (_rot != 90) ) { return undefined }
+        let _s = QkSize(_l.item)
+        if ( _s == undefined ) { return undefined }
+        if ( _rot == 90 ) { _s = [_s[1], _s[0]] }
+        if ( !QkRect(_grid, _x, _y, _s[0], _s[1], true) ) { return undefined }
+    }
+    return _grid
+}
+
+QkSpace = func(_grid, _src, _qty) {
+    if ( ArrayLength(StructGetNames(_grid)) == (QK_COLS * QK_ROWS) ) { return undefined }
+    let _s = QkSize(_src.item)
+    if ( _s == undefined ) { return undefined }
+    let _turn = 0
+    while ( _turn < 2 ) {
+        let _i = 0
+        while ( _i < (QK_COLS * QK_ROWS) ) {
+            let _x = _i % QK_COLS
+            let _y = _i // QK_COLS
+            if ( QkRect(_grid, _x, _y, _s[0], _s[1], false) ) {
+                QkRect(_grid, _x, _y, _s[0], _s[1], true)
+                return { item : _src.item, quantity : _qty, durability : _src.durability,
+                         x : _x * QK_CELL, y : _y * QK_CELL, rotation : _turn * 90 }
+            }
+            _i += 1
+        }
+        if ( _s[0] == _s[1] ) { break }
+        _s = [_s[1], _s[0]]
+        _turn += 1
+    }
+    return undefined
+}
+
+-- The index lives for one keypress. All items on a tab share the same grid.
+-- A saved snapshot is compared with a fresh read before every write.
+QkIndex = func(_wanted, _p) {
+    let _items = StashGetPage(_p)
+    let _page = { num : _p, items : _items, before : "", grid : undefined, dirty : false, told : false, live : false }
+    let _matches = {}
+    let _i = 0
+    while ( _i < ArrayLength(_items) ) {
+        let _id = StructGet(_items[_i], "item")
+        _i += 1
+        if ( !IsString(_id) ) { continue }
+        let _box = false
+        if ( (qk_game != undefined) and QkIsBox(_id) ) {
+            _page.live = true
+            _box = true
+            _id = QkHeld(_id)
+            if ( _id == undefined ) { continue }
+        }
+        let _tabs = StructGet(_wanted, _id)
+        if ( _tabs == undefined ) { continue }
+        if ( !StructExists(_matches, _id) ) {
+            let _entry = { page : _page, rows : [], boxes : [], planned : false }
+            StructSet(_matches, _id, _entry)
+            ArrayPush(_tabs, _entry)
+        }
+        let _match = StructGet(_matches, _id)
+        if ( _box ) { ArrayPush(_match.boxes, _items[_i - 1]) } else { ArrayPush(_match.rows, _items[_i - 1]) }
+    }
+    _page.before = JsonStringify(_items, false)
+    if ( _page.before != "" ) { _page.grid = QkGrid(_items, _page.live) }
+    return _page
+}
+
+QkPlan = func(_src, _tabs, _all, _stats) {
+    let _plan = { pages : [], left : _src.quantity }
+    let _limit = ItemGetStackLimit(_src.item)
+    -- Containers first, on any tab. They keep a count only, so nothing worn goes in. A full one is
+    -- like a full stack: its own tab is tried first for the rest.
+    let _p = 0
+    while ( _p < ArrayLength(_tabs) ) {
+        let _match = _tabs[_p]
+        _p += 1
+        _match.planned = false
+        if ( (_match.page.grid == undefined) or (_src.durability != 100) ) { continue }
+        let _b = 0
+        while ( _b < ArrayLength(_match.boxes) ) {
+            let _box = _match.boxes[_b]
+            _b += 1
+            if ( !_match.planned ) {
+                _match.planned = true
+                ArrayPush(_plan.pages, _match)
+            }
+            let _in = Max(0, Min(QK_BOX_MAX - QkAmount(_box), _plan.left))
+            if ( _in > 0 ) {
+                _box.container_amount = QkAmount(_box) + _in
+                _plan.left = _plan.left - _in
+                _match.page.dirty = true
+            }
+        }
+    }
+    let _order = []
+    _p = 0
+    while ( _p < ArrayLength(_plan.pages) ) {
+        ArrayPush(_order, _plan.pages[_p])
+        _p += 1
+    }
+    _p = 0
+    while ( _p < ArrayLength(_tabs) ) {
+        if ( !_tabs[_p].planned ) { ArrayPush(_order, _tabs[_p]) }
+        _p += 1
+    }
+    _p = 0
+    while ( (_p < ArrayLength(_order)) and (_plan.left > 0) ) {
+        let _match = _order[_p]
+        let _page = _match.page
+        _p += 1
+        if ( (_page.grid == undefined) and !_page.told ) {
+            _page.told = true
+            if ( _stats.skipped != "" ) { _stats.skipped = _stats.skipped + ", " }
+            _stats.skipped = _stats.skipped + String(_page.num + 1)
+        }
+        if ( _page.grid == undefined ) { continue }
+        let _matches = false
+        let _i = 0
+        while ( (_i < ArrayLength(_match.rows)) and (_plan.left > 0) ) {
+            let _dst = _match.rows[_i]
+            _i += 1
+            if ( _dst.durability != _src.durability ) { continue }
+            if ( _page.live and !QkPlain(_dst) ) { continue }
+            _matches = true
+            let _add = Min(_limit - _dst.quantity, _plan.left)
+            if ( _add > 0 ) {
+                _dst.quantity = _dst.quantity + _add
+                _plan.left = _plan.left - _add
+                _page.dirty = true
+            }
+        }
+        if ( _matches and !_match.planned ) {
+            _match.planned = true
+            ArrayPush(_plan.pages, _match)
+        }
+    }
+    -- Each source is at most one legal stack. Only after exhausting every
+    -- partial stack can it take a free slot, on a tab that matched before.
+    _p = 0
+    while ( (_plan.left > 0) and (_p < ArrayLength(_plan.pages)) ) {
+        let _match = _plan.pages[_p]
+        let _page = _match.page
+        _p += 1
+        let _new = QkSpace(_page.grid, _src, _plan.left)
+        if ( _new != undefined ) {
+            ArrayPush(_page.items, _new)
+            ArrayPush(_match.rows, _new)
+            _page.dirty = true
+            _plan.left = 0
+        }
+    }
+    -- Nothing like it in the stash, or no room where it is: the first tab with room. The next of its kind
+    -- finds it there.
+    _p = 0
+    while ( (_plan.left > 0) and (_p < ArrayLength(_all)) ) {
+        let _page = _all[_p]
+        _p += 1
+        if ( _page.grid == undefined ) { continue }
+        let _new = QkSpace(_page.grid, _src, _plan.left)
+        if ( _new != undefined ) {
+            let _entry = { page : _page, rows : [_new], boxes : [], planned : true }
+            ArrayPush(_page.items, _new)
+            ArrayPush(_tabs, _entry)
+            ArrayPush(_plan.pages, _entry)
+            _page.dirty = true
+            _plan.left = 0
+        }
+    }
+    return _plan
+}
+
+-- The engine rebuilds placement, seen and created_from_player on write. Verify
+-- the payload and grid coordinates, including every unrelated stack.
+QkSaved = func(_got, _expected) {
+    if ( ArrayLength(_got) != ArrayLength(_expected) ) { return false }
+    let _i = 0
+    while ( _i < ArrayLength(_got) ) {
+        let _a = _got[_i]
+        let _b = _expected[_i]
+        if ( (_a.item != _b.item) or (_a.quantity != _b.quantity) ) { return false }
+        if ( (_a.durability != _b.durability) or (_a.rotation != _b.rotation) ) { return false }
+        if ( QkAmount(_a) != QkAmount(_b) ) { return false }
+        if ( (QkCell(_a.x) != QkCell(_b.x)) or (QkCell(_a.y) != QkCell(_b.y)) ) { return false }
+        _i += 1
+    }
+    return true
+}
+
+-- A previous item_removed callback can lower another item's stack limit
+-- without changing the page itself. Do not let the writer clamp that row.
+QkFitsLimits = func(_items) {
+    let _i = 0
+    while ( _i < ArrayLength(_items) ) {
+        let _row = _items[_i]
+        _i += 1
+        if ( !ItemExists(_row.item) ) { return false }
+        let _limit = ItemGetStackLimit(_row.item)
+        if ( !QkWhole(_limit) ) { return false }
+        if ( _row.quantity > _limit ) { return false }
+    }
+    return true
+}
+
+QkAbort = func(_undo, _stats) {
+    _stats.failed = true
+    let _i = ArrayLength(_undo)
+    while ( _i > 0 ) {
+        _i -= 1
+        let _old = _undo[_i]
+        if ( !QkWrite(_old, _old.items) ) {
+            _stats.check = true
+        } else if ( !QkSaved(StashGetPage(_old.num), _old.items) ) {
+            _stats.check = true
+        }
+    }
+    return undefined
+}
+
+-- InventoryRemove takes the whole source. Only a partial deposit needs an
+-- InventoryAdd. If another mod fills the freed slot, keep exactly what is owed
+-- in this save until a later F10. Never reuse an in-memory debt across saves.
+QkReturn = func(_rest) {
+    let _id = _rest.item
+    while ( _rest.quantity > 0 ) {
+        if ( !ItemExists(_id) ) { return false }
+        let _limit = ItemGetStackLimit(_id)
+        if ( !QkWhole(_limit) ) { return false }
+        if ( _limit < 1 ) { return false }
+        let _qty = Min(_rest.quantity, _limit)
+        if ( !InventoryAdd({ item : _id, quantity : _qty, durability : _rest.durability }) ) {
+            return false
+        }
+        _rest.quantity = _rest.quantity - _qty
+    }
+    return true
+}
+
+QkKeepRest = func(_rest, _stats) {
+    FileDataWrite("remainder", _rest)
+    let _stored = FileDataRead("remainder")
+    if ( JsonStringify(_stored, false) != JsonStringify(_rest, false) ) {
+        _stats.check = true
+        ModLog("Could not verify returned item balance for " + _rest.item + " x " + String(_rest.quantity))
+        return undefined
+    }
+    _stats.pending = true
+    ModLog("Waiting for bag space: " + String(_rest.quantity) + " x " + _rest.item)
+    return undefined
+}
+
+-- A single bag stack is the transaction boundary. Do all page writes before
+-- removal, with independent originals. No screen, timer or network round trip.
+QkMove = func(_src, _snapshot, _tabs, _all, _stats) {
+    if ( !QkReady() or (QkSource(_src, _snapshot) == undefined) ) {
+        _stats.failed = true
+        return undefined
+    }
+    let _plan = QkPlan(_src, _tabs, _all, _stats)
+    let _moved = _src.quantity - _plan.left
+    if ( _moved == 0 ) { return undefined }
+    let _undo = []
+    let _stash = StashItemCount(_src.item)
+    let _bag = InventoryItemCount(_src.item)
+    let _i = 0
+    while ( _i < ArrayLength(_plan.pages) ) {
+        let _page = _plan.pages[_i].page
+        _i += 1
+        if ( !_page.dirty ) { continue }
+        let _old = StashGetPage(_page.num)
+        if ( _page.before == "" ) { return QkAbort(_undo, _stats) }
+        if ( JsonStringify(_old, false) != _page.before ) { return QkAbort(_undo, _stats) }
+        if ( !_page.live and !QkFitsLimits(_page.items) ) { return QkAbort(_undo, _stats) }
+        if ( !QkWrite(_page, _page.items) ) { return QkAbort(_undo, _stats) }
+        ArrayPush(_undo, { num : _page.num, items : _old, live : _page.live })
+        let _saved = StashGetPage(_page.num)
+        if ( !QkSaved(_saved, _page.items) ) { return QkAbort(_undo, _stats) }
+        _page.before = JsonStringify(_saved, false)
+        _page.dirty = false
+    }
+    -- The game's totals include container contents. Only compare deltas.
+    if ( StashItemCount(_src.item) != (_stash + _moved) ) { return QkAbort(_undo, _stats) }
+    let _live = QkSource(_src, _snapshot)
+    if ( _live == undefined ) { return QkAbort(_undo, _stats) }
+    let _ok = InventoryRemove(_live)
+    let _removed = _bag - InventoryItemCount(_src.item)
+    if ( !_ok and (_removed == 0) ) { return QkAbort(_undo, _stats) }
+    if ( !_ok ) {
+        -- Removal reported failure but the bag changed. Do not guess which
+        -- side to compensate, or retry the transfer on this press.
+        _stats.check = true
+        return undefined
+    }
+    _stats.units = _stats.units + _moved
+    _stats.stacks = _stats.stacks + 1
+    if ( _plan.left > 0 ) {
+        let _rest = { item : _src.item, quantity : _plan.left, durability : _src.durability }
+        if ( !QkReturn(_rest) ) { QkKeepRest(_rest, _stats) }
+    }
+    -- Successful removal always took a whole stack. Even if a synchronous
+    -- callback granted more of this item, its remainder was still owed.
+    if ( _removed != _src.quantity ) { _stats.check = true }
+    return undefined
+}
+
+QkAmmo = func() {
+    let _ammo = []
+    let _guns = [EquipmentGet("primary"), EquipmentGet("secondary")]
+    let _i = 0
+    while ( _i < ArrayLength(_guns) ) {
+        if ( IsStruct(_guns[_i]) ) { ArrayPush(_ammo, StructGet(_guns[_i], "ammo_id")) }
+        _i += 1
+    }
+    return _ammo
+}
+
+-- Returns the job to work through, or undefined when this press is already done.
+QkBegin = func(_stats) {
+    let _rest = FileDataRead("remainder")
+    if ( _rest != undefined ) {
+        if ( !IsStruct(_rest) ) {
+            _stats.check = true
+            return undefined
+        }
+        if ( !QkWhole(StructGet(_rest, "quantity")) or !IsString(StructGet(_rest, "item")) or !IsNumber(StructGet(_rest, "durability")) ) {
+            _stats.check = true
+            return undefined
+        }
+        -- Clear before retry so a completed return can never be paid twice.
+        if ( (_rest.durability < 0) or (_rest.durability > 100) ) {
+            _stats.check = true
+            return undefined
+        }
+        if ( !FileDataDelete("remainder") ) {
+            _stats.check = true
+            return undefined
+        }
+        if ( QkReturn(_rest) ) {
+            _stats.returned = true
+        } else {
+            QkKeepRest(_rest, _stats)
+        }
+        return undefined
+    }
+    QkBridge()
+    let _ammo = QkAmmo()
+    let _i = 0
+    let _bag = InventoryGetItems()
+    let _sources = []
+    let _wanted = {}
+    _i = 0
+    while ( _i < ArrayLength(_bag) ) {
+        let _src = _bag[_i]
+        _i += 1
+        if ( QkCandidate(_src, _ammo) ) {
+            ArrayPush(_sources, { loot : _src, snapshot : QkText(_src), item : _src.item, quantity : _src.quantity,
+                                  key : JsonStringify([_src.item, _src.durability], false) })
+            StructSet(_wanted, _src.item, [])
+        }
+    }
+    if ( ArrayLength(_sources) == 0 ) { return undefined }
+    return { stats : _stats, sources : _sources, wanted : _wanted, full : {}, all : [],
+             page : 0, pages : StashPageCount(), next : 0 }
+}
+
+-- One tab to read or one bag stack to move. True when the job is done.
+QkStep = func(_job) {
+    if ( _job.page < _job.pages ) {
+        ArrayPush(_job.all, QkIndex(_job.wanted, _job.page))
+        _job.page = _job.page + 1
+        return false
+    }
+    let _stats = _job.stats
+    while ( _job.next < ArrayLength(_job.sources) ) {
+        let _source = _job.sources[_job.next]
+        let _src = _source.loot
+        _job.next = _job.next + 1
+        let _tabs = StructGet(_job.wanted, _source.item)
+        if ( StructExists(_job.full, _source.key) ) { continue }
+        -- It can have become quest loot or gun ammo since the press.
+        if ( !QkCandidate(_src, QkAmmo()) ) { continue }
+        let _previous = _stats.units
+        QkMove(_src, _source.snapshot, _tabs, _job.all, _stats)
+        if ( _stats.failed or _stats.check or _stats.pending ) { return true }
+        if ( (_stats.units - _previous) < _source.quantity ) { StructSet(_job.full, _source.key, true) }
+        return false
+    }
+    return true
+}
+
+QkReport = func(_s) {
+    if ( _s.pending ) {
+        return QkNotice("Quick Stack has items to return. Make room in your bag and press F10.", "돌려받을 아이템이 있습니다. 가방에 공간을 만든 뒤 F10을 누르세요.")
+    }
+    if ( _s.check ) {
+        return QkNotice("Quick Stack stopped. Check your bag and stash before continuing.", "빠른 보관 중단. 계속하기 전에 가방과 보관함을 확인하세요.")
+    }
+    if ( _s.returned ) { return QkNotice("Quick Stack returned the remaining items.", "남은 아이템을 가방에 돌려놓았습니다.") }
+    let _items = if _s.units == 1 { " item" } else { " items" }
+    let _stacks = if _s.stacks == 1 { " stack" } else { " stacks" }
+    let _en = "Quick Stack stored " + String(_s.units) + _items + " from " + String(_s.stacks) + _stacks + "."
+    let _ko = "가방 " + String(_s.stacks) + "묶음에서 아이템 " + String(_s.units) + "개를 보관했습니다."
+    if ( _s.units == 0 ) {
+        _en = "Quick Stack stored nothing: nothing to store, or no room."
+        _ko = "보관할 아이템이 없거나 공간이 없습니다."
+    }
+    if ( _s.stopped ) {
+        _en = "Quick Stack stopped after " + String(_s.units) + _items + ". Press F10 again to continue."
+        _ko = String(_s.units) + "개 보관 후 중단했습니다. 계속하려면 F10을 다시 누르세요."
+    } else if ( _s.failed ) {
+        _en = "Quick Stack stopped after " + String(_s.units) + _items + ". Last transfer cancelled."
+        _ko = String(_s.units) + "개 보관 후 중단했습니다. 마지막 이동은 취소됐습니다."
+    } else if ( _s.skipped != "" ) {
+        _en = _en + " Skipped protected tabs (" + _s.skipped + ")."
+        _ko = _ko + " 보호된 페이지(" + _s.skipped + ")는 건너뛰었습니다."
+    }
+    return QkNotice(_en, _ko)
+}
+
+QkEnterHub = func() {
+    qk_closed = 0
+    qk_job = undefined
+    return undefined
+}
+EventAssignFunction("enter_hub", QkEnterHub)
+
+-- The padlock, 7 x 8 pixels. White: the badge's colour tints it.
+QkMakeLock = func() {
+    let _o = 0
+    let _w = 16777215 + 255 * 16777216
+    let _d = 255 * 16777216
+    SpriteCreateFromPixels("lock", 7, 8, [[
+        _o, _o, _w, _w, _w, _o, _o,
+        _o, _w, _o, _o, _o, _w, _o,
+        _o, _w, _o, _o, _o, _w, _o,
+        _w, _w, _w, _w, _w, _w, _w,
+        _w, _w, _w, _d, _w, _w, _w,
+        _w, _w, _w, _d, _w, _w, _w,
+        _w, _w, _w, _w, _w, _w, _w,
+        _d, _d, _d, _d, _d, _d, _d]], 0, 0)
+    return undefined
+}
+QkMakeLock()
+ItemActionAdd(QK_KEEP_ACTION, "*")
+
+EventAssignFunction("item_action", func(_loot, _action) {
+    if ( _action != QK_KEEP_ACTION ) { return undefined }
+    -- the mark says in which corner the padlock is: one that no other mod's badge has ("": none was free)
+    let _at = LootGetData(_loot, QK_KEEP)
+    if ( _at != undefined ) {
+        LootSetData(_loot, QK_KEEP, undefined)
+        if ( _at != "" ) { LootSetBadge(_loot, _at, undefined) }
+        return undefined
+    }
+    let _badges = undefined
+    let _data = StructGet(_loot, "mod_data")
+    if ( IsStruct(_data) ) { _badges = StructGet(_data, QK_BADGE) }
+    let _corners = ["tr", "tl", "bl", "br"]
+    let _free = ""
+    let _i = 0
+    while ( (_free == "") and (_i < 4) ) {
+        if ( !IsStruct(_badges) ) { _free = _corners[_i] } else if ( !StructExists(_badges, _corners[_i]) ) { _free = _corners[_i] }
+        _i += 1
+    }
+    LootSetData(_loot, QK_KEEP, _free)
+    if ( _free != "" ) { LootSetBadge(_loot, _free, "lock", "#FFD040", 1) }
+    return undefined
+})
+
+EventAssignFunction("draw_gui", func() {
+    let _pressed = KeyboardCheckPressed(QK_KEY) and !qk_down
+    qk_down = KeyboardCheck(QK_KEY)
+    if ( !QkReady() ) {
+        qk_closed = 0
+        if ( qk_job != undefined ) {
+            -- Between two stacks, so nothing is half moved.
+            let _cut = qk_job.stats
+            let _left = (qk_job.page < qk_job.pages) or (qk_job.next < ArrayLength(qk_job.sources))
+            qk_job = undefined
+            _cut.stopped = _left
+            QkReport(_cut)
+            return undefined
+        }
+        if ( _pressed and GameIsInHub() and InventoryIsOpen() ) {
+            QkNotice("Close your inventory, then press F10.", "가방을 닫은 뒤 F10을 누르세요.")
+        }
+        return undefined
+    }
+    if ( qk_closed < QK_SETTLE ) {
+        qk_closed += 1
+        if ( _pressed ) { QkNotice("Inventory is closing. Press F10 again.", "가방을 닫는 중입니다. F10을 다시 누르세요.") }
+        return undefined
+    }
+    -- The game ends a mod function whose loops run for a second, which could fall between
+    -- the stash write and the bag removal. So each frame does one tab or one stack.
+    -- The job is put away first: after an error the next F10 starts clean.
+    if ( qk_job != undefined ) {
+        let _job = qk_job
+        qk_job = undefined
+        if ( QkStep(_job) ) {
+            QkReport(_job.stats)
+        } else {
+            qk_job = _job
+        }
+        return undefined
+    }
+    if ( !_pressed ) { return undefined }
+    let _stats = { units : 0, stacks : 0, failed : false, stopped : false, check : false, skipped : "", pending : false, returned : false }
+    qk_job = QkBegin(_stats)
+    if ( qk_job != undefined ) { return undefined }
+    QkReport(_stats)
+    return undefined
+})

@@ -1,0 +1,622 @@
+-- Basement Slots (No Patch) — ZERO Sievert 1.5.1, Mod API 5
+--
+-- Adds a basement to the hideout with 8 more base-module slots, without patching data.win.
+--
+-- How the game keeps slots (read from the game's code):
+--   global.sl_id[slot]      = slot              (7 entries, slots 0..6)
+--   global.sl_free[slot]    = 0 free, 1 locked, 2 occupied
+--   global.sl_base_id[slot] = module id, or -1
+--   one obj_base_parent instance per slot in r_hub (its Create makes the supply pile / build site,
+--   its Alarm 0 lays out the module's furniture). Saving and loading loop over array_length(sl_id).
+-- So this mod appends 8 entries to the three arrays, reloads the base from the save, and places 8
+-- obj_base_parent instances in an unused part of r_hub (the basement). The game's own build sites,
+-- build screen, saving and loading do the rest.
+--
+-- The arrays and instances are reached through the game's undocumented GML interface
+-- (__katspeak_get_gml_interface), as the Quality of Life mod does. Every step is checked and
+-- logged (mod_logs/basement_slots_np.log); on any failure the mod stops and changes nothing more.
+-- A slot instance must never exist while the arrays are shorter than its slot id: the game's
+-- slot getters abort the game on an out-of-range slot. Instances are only made after the arrays
+-- have been grown and read back.
+
+bs_name = "Basement Slots (No Patch)"   -- must match meta.ini name (the game's mod registry key)
+bs_version = "v0.1.1"
+bs_id = "basement_slots_np"             -- must match meta.ini id (ModLog writes mod_logs/<id>.log)
+
+bs_base_count = 7    -- the game's slots: 0..6
+bs_extra = 8         -- the basement's slots: 7..14
+bs_total = 15
+
+-- The basement: an unused part of r_hub (only the roof tile; checked with TileGet before use).
+-- Room pixels, on the 16 px tile grid.
+bs_x1 = 1296
+bs_y1 = 48
+bs_x2 = 1776
+bs_y2 = 304
+bs_slot_x0 = 1344     -- top-left of the first slot in each row (slots are 48 x 48)
+bs_slot_dx = 96
+bs_slot_rows = [80, 208]
+bs_slot_cols = 4
+bs_light_y = 168
+
+-- Hatches: one in the bunker's dead-end corner beside the base wing, one in the basement.
+bs_down_x = 352
+bs_down_y = 1056
+bs_up_x = 1320
+bs_up_y = 168
+bs_hatch_radius = 20
+-- where a climb puts the player: clear of the other hatch's [F] radius, on open floor
+bs_land_down_x = 1356   -- in the basement, between the two rows of slots
+bs_land_down_y = 168
+bs_land_up_x = 352      -- in the bunker, just north of the hatch
+bs_land_up_y = 1028
+
+-- Tile layers of r_hub that must be empty where the basement goes. Walls_above holds the roof
+-- tile over unused space; it is cleared over the basement floor.
+bs_empty_layers = ["Floor", "Floor_decoration", "Floor_outside", "Walls_below", "walls_below_outside", "Ferrovia", "walls_above_outside"]
+
+bs_grown_flag = "basement_slots_np_grown"   -- a game global set once the arrays are grown (survives mod reloads)
+bs_api = undefined
+bs_fail = ""
+bs_fn = {}
+bs_obj = -1
+bs_shadow = -1          -- obj_object_shadow: made by the hideout's room code, after its instances' Create
+bs_walls_added = false   -- walls and lights were added since the mods last loaded
+
+bs_needed_api = ["variable_global_get", "variable_global_set", "asset_get_index", "method", "is_method", "is_array", "is_real", "array_length", "array_set", "instance_create_depth", "instance_number", "instance_find", "instance_exists", "variable_instance_get", "variable_instance_set"]
+bs_needed_fns = ["base_load", "base_slots_rebuild", "scr_save_skill_and_base"]
+
+bs_log = func(_text) {
+    ModLog(bs_version + " | " + _text)
+    ShowDebugMessage("[Basement Slots] " + _text)
+}
+
+bs_stop = func(_why) {
+    bs_fail = _why
+    bs_log("stopped: " + _why)
+    return false
+}
+
+bs_yes = func(_b) {
+    if _b { return "yes" }
+    return "no"
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The GML interface
+-- ---------------------------------------------------------------------------------------------
+
+bs_api_usable = func(_api) {
+    let _ok = IsStruct(_api)
+    let _i = 0
+    while _ok and (_i < ArrayLength(bs_needed_api)) {
+        if StructGet(_api, bs_needed_api[_i]) == undefined { _ok = false }
+        _i += 1
+    }
+    return _ok
+}
+
+bs_is_owner = func(_entry) {
+    let _ok = false
+    if IsStruct(_entry) {
+        let _events = StructGet(_entry, "event_functions")
+        if IsStruct(_events) {
+            _ok = (StructGet(_events, "enter_hub") == bs_on_enter_hub)
+        }
+    }
+    return _ok
+}
+
+-- This mod's own entry in the game's mod registry (global.Mods_Data): the entry under its name when
+-- enabled, else the enabled entry holding its enter_hub function (as Quality of Life finds its own).
+bs_find_owner = func(_registry) {
+    let _owner = undefined
+    if IsStruct(_registry) {
+        let _named = StructGet(_registry, bs_name)
+        if IsStruct(_named) {
+            if StructGet(_named, "enabled") == true { _owner = _named }
+        }
+        if _owner == undefined {
+            let _names = StructGetNames(_registry)
+            let _i = 0
+            while (_i < ArrayLength(_names)) and (_owner == undefined) {
+                let _candidate = StructGet(_registry, _names[_i])
+                if bs_is_owner(_candidate) {
+                    if StructGet(_candidate, "enabled") != false { _owner = _candidate }
+                }
+                _i += 1
+            }
+        }
+    }
+    return _owner
+}
+
+bs_get_api = func() {
+    if bs_api != undefined { return bs_api }
+    if !StructExists(-(5), "Mods_Data") {
+        bs_stop("the game's mod registry was not found")
+        return undefined
+    }
+    if !StructExists(-(5), "__katspeak_get_gml_interface") {
+        bs_stop("the game's GML interface was not found")
+        return undefined
+    }
+    -- ScriptGet reads the current context's scripts: point it at the globals for a moment. The
+    -- stand-in keeps this mod's id and name, which ModLog reads, so a failure below still logs.
+    -- (The previous context cannot be saved: StructGet on -(5) always gives undefined. The game puts
+    -- it back when this callback returns.)
+    StructSet(-(5), "__Mods_Context_Current", { scripts: -(5), mod_id: bs_id, mod_name: bs_name })
+    let _registry = ScriptGet("Mods_Data")
+    let _factory = ScriptGet("__katspeak_get_gml_interface")
+    let _shared = undefined
+    if StructExists(-(5), "gml") { _shared = ScriptGet("gml") }
+    let _owner = bs_find_owner(_registry)
+    if _owner == undefined {
+        bs_stop("this mod's entry in the mod registry was not found")
+        return undefined
+    }
+    -- back to this mod's own context before calling anything
+    StructSet(-(5), "__Mods_Context_Current", _owner)
+    let _api = undefined
+    if bs_api_usable(_shared) {
+        _api = _shared
+    } else {
+        -- the factory reads two globals that this build may not define (Quality of Life does the same)
+        let _had3 = StructExists(-(5), "is_vec3")
+        let _had4 = StructExists(-(5), "is_vec4")
+        if !_had3 { StructSet(-(5), "is_vec3", 0) }
+        if !_had4 { StructSet(-(5), "is_vec4", 0) }
+        if _factory != undefined { _api = _factory() }
+        if !_had3 { StructRemove(-(5), "is_vec3") }
+        if !_had4 { StructRemove(-(5), "is_vec4") }
+    }
+    if !bs_api_usable(_api) {
+        bs_stop("the GML interface lacks a function this mod needs")
+        return undefined
+    }
+    bs_api = _api
+    return bs_api
+}
+
+-- A game function by name: functions are kept as globals; else through the asset index.
+bs_lookup_fn = func(_name) {
+    let _f = bs_api.variable_global_get(_name)
+    if !bs_api.is_method(_f) {
+        _f = undefined
+        let _idx = bs_api.asset_get_index(_name)
+        if _idx < 0 { _idx = bs_api.asset_get_index("gml_Script_" + _name) }
+        if _idx >= 0 { _f = bs_api.method(-(5), _idx) }
+    }
+    return _f
+}
+
+bs_resolve = func() {
+    let _i = 0
+    while _i < ArrayLength(bs_needed_fns) {
+        let _name = bs_needed_fns[_i]
+        let _f = bs_lookup_fn(_name)
+        if _f == undefined { return bs_stop("game function not found: " + _name) }
+        StructSet(bs_fn, _name, _f)
+        _i += 1
+    }
+    bs_obj = bs_api.asset_get_index("obj_base_parent")
+    if bs_obj < 0 { return bs_stop("game object not found: obj_base_parent") }
+    bs_shadow = bs_api.asset_get_index("obj_object_shadow")
+    if bs_shadow < 0 { bs_log("game object not found: obj_object_shadow (the base is never rebuilt mid-room)") }
+    return true
+}
+
+bs_call = func(_name) {
+    let _f = StructGet(bs_fn, _name)
+    _f()
+}
+
+-- Re-lays every slot's furniture now. Only once the room is finished: the game's rebuild ends in
+-- scr_destroy_base_decor, which reads obj_object_shadow, and the hideout makes that object in its room
+-- code, after the room's instances are created. enter_hub fires during that creation (from the
+-- player's Create), so there the rebuild would fail; it is not needed there either, since every slot
+-- lays out its furniture on its first step from the arrays as this mod left them.
+bs_rebuild = func() {
+    let _ready = false
+    if bs_shadow >= 0 { _ready = bs_api.instance_exists(bs_shadow) }
+    if _ready {
+        bs_call("base_slots_rebuild")
+    } else {
+        bs_log("no rebuild now: the room is still being made; the slots lay out on their first step")
+    }
+    return _ready
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The slot arrays
+-- ---------------------------------------------------------------------------------------------
+
+bs_arrays = func() {
+    return [bs_api.variable_global_get("sl_id"), bs_api.variable_global_get("sl_free"), bs_api.variable_global_get("sl_base_id")]
+}
+
+-- true when all three arrays have bs_total entries and sl_id[i] == i
+bs_arrays_ok = func() {
+    let _a = bs_arrays()
+    if !(bs_api.is_array(_a[0]) and bs_api.is_array(_a[1]) and bs_api.is_array(_a[2])) { return false }
+    if bs_api.array_length(_a[0]) < bs_total { return false }
+    if bs_api.array_length(_a[1]) < bs_total { return false }
+    if bs_api.array_length(_a[2]) < bs_total { return false }
+    let _i = 0
+    let _ok = true
+    while _i < bs_total {
+        if _a[0][_i] != _i { _ok = false }
+        _i += 1
+    }
+    return _ok
+}
+
+-- Append entries up to bs_total. Never overwrites an entry. The fill value for sl_id is the index.
+bs_append = func(_arr, _fill, _is_id) {
+    let _i = bs_api.array_length(_arr)
+    while _i < bs_total {
+        if _is_id { bs_api.array_set(_arr, _i, _i) } else { bs_api.array_set(_arr, _i, _fill) }
+        _i += 1
+    }
+}
+
+-- The same, on a copy that replaces the global (used only if writing in place did not stick).
+bs_replace = func(_global, _fill, _is_id) {
+    let _old = bs_api.variable_global_get(_global)
+    let _new = []
+    let _n = bs_api.array_length(_old)
+    let _i = 0
+    while _i < bs_total {
+        if _i < _n {
+            ArrayPush(_new, _old[_i])
+        } else {
+            if _is_id { ArrayPush(_new, _i) } else { ArrayPush(_new, _fill) }
+        }
+        _i += 1
+    }
+    bs_api.variable_global_set(_global, _new)
+}
+
+-- Returns "grown" (grown now), "ready" (already grown earlier in this game session) or "" (stopped).
+bs_grow = func() {
+    let _a = bs_arrays()
+    if !(bs_api.is_array(_a[0]) and bs_api.is_array(_a[1]) and bs_api.is_array(_a[2])) {
+        bs_stop("the slot arrays were not found")
+        return ""
+    }
+    let _n_id = bs_api.array_length(_a[0])
+    let _n_free = bs_api.array_length(_a[1])
+    let _n_mod = bs_api.array_length(_a[2])
+    bs_log("slot arrays: sl_id " + String(_n_id) + ", sl_free " + String(_n_free) + ", sl_base_id " + String(_n_mod))
+    let _mine = StructExists(-(5), bs_grown_flag)
+    if _n_id == bs_total {
+        if !_mine {
+            bs_stop("the game already has 15 slots: another slot mod or a patched game is active")
+            return ""
+        }
+        if bs_arrays_ok() { return "ready" }
+        bs_stop("the slot arrays changed since this mod grew them")
+        return ""
+    }
+    if _n_id != bs_base_count {
+        bs_stop("unexpected slot count " + String(_n_id) + " (expected 7): another slot mod or a game update")
+        return ""
+    }
+    -- sl_free / sl_base_id are 7 long, or 13 after the game's new-game reset (it clears 0..12)
+    if (_n_free < bs_base_count) or (_n_free > bs_total) or (_n_mod < bs_base_count) or (_n_mod > bs_total) {
+        bs_stop("unexpected slot array sizes")
+        return ""
+    }
+    bs_append(_a[1], 0, false)
+    bs_append(_a[2], -1, false)
+    bs_append(_a[0], 0, true)
+    if !bs_arrays_ok() {
+        bs_log("writing in place did not stick; replacing the arrays")
+        bs_replace("sl_free", 0, false)
+        bs_replace("sl_base_id", -1, false)
+        bs_replace("sl_id", 0, true)
+    }
+    if !bs_arrays_ok() {
+        bs_stop("the slot arrays could not be grown")
+        return ""
+    }
+    StructSet(-(5), bs_grown_flag, true)
+    bs_log("slot arrays grown to 15")
+    return "grown"
+}
+
+-- Frees basement slots that cannot be right. Returns true when something changed.
+--  * a module that is also in a lower slot (each module goes in one slot; the lowest one keeps it)
+--  * a module of level 0: never built in this save. This is what a new game leaves behind: the game's
+--    new-game reset clears slots 0..12 only, so slots 13..14 keep what the save loaded before had.
+--    (A built module has level 1 or more; uninstalling keeps the level.)
+bs_tidy = func() {
+    let _a = bs_arrays()
+    let _free = _a[1]
+    let _mod = _a[2]
+    let _lvl = bs_api.variable_global_get("base_lvl")
+    let _n_lvl = 0
+    if bs_api.is_array(_lvl) { _n_lvl = bs_api.array_length(_lvl) }
+    let _changed = false
+    let _i = bs_base_count
+    while _i < bs_total {
+        if _free[_i] == 2 {
+            let _m = _mod[_i]
+            let _why = ""
+            let _j = 0
+            while _j < _i {
+                if (_free[_j] == 2) and (_mod[_j] == _m) { _why = "also in slot " + String(_j) }
+                _j += 1
+            }
+            if _why == "" {
+                if (_m >= 0) and (_m < _n_lvl) {
+                    if _lvl[_m] <= 0 { _why = "not built in this save" }
+                } else {
+                    _why = "unknown module"
+                }
+            }
+            if _why != "" {
+                bs_log("slot " + String(_i) + " freed: module " + String(_m) + " " + _why)
+                bs_api.array_set(_free, _i, 0)
+                bs_api.array_set(_mod, _i, -1)
+                _changed = true
+            }
+        }
+        _i += 1
+    }
+    return _changed
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The basement area
+-- ---------------------------------------------------------------------------------------------
+
+bs_in_basement = func(_x, _y) {
+    return (_x >= bs_x1) and (_x < bs_x2) and (_y >= bs_y1) and (_y < bs_y2)
+}
+
+-- Returns "built" (painted now), "ready" (already painted) or "" (stopped). _walls: add walls and lights.
+bs_shell = func(_walls) {
+    let _floor = TileGet("Floor", bs_down_x, bs_down_y)
+    if _floor <= 0 {
+        bs_stop("could not read the bunker floor tile beside the base wing (" + String(_floor) + ")")
+        return ""
+    }
+    -- only layers that are tile layers in this room (TileGet gives -1 for a wrong layer)
+    let _layers = ["Floor"]
+    let _l = 1
+    while _l < ArrayLength(bs_empty_layers) {
+        if TileGet(bs_empty_layers[_l], bs_down_x, bs_down_y) == -1 {
+            bs_log("tile layer not in this room, not checked: " + bs_empty_layers[_l])
+        } else {
+            ArrayPush(_layers, bs_empty_layers[_l])
+        }
+        _l += 1
+    }
+    -- the area and a one-tile border must be unused ground, or already this mod's floor
+    let _bad = 0
+    let _ours = 0
+    let _cells = 0
+    let _y = bs_y1 - 16
+    while _y < bs_y2 + 16 {
+        let _x = bs_x1 - 16
+        while _x < bs_x2 + 16 {
+            let _inside = bs_in_basement(_x, _y)
+            if _inside { _cells += 1 }
+            _l = 0
+            while _l < ArrayLength(_layers) {
+                let _t = TileGet(_layers[_l], _x + 8, _y + 8)
+                if _t != 0 {
+                    if _inside and (_l == 0) and (_t == _floor) { _ours += 1 } else { _bad += 1 }
+                }
+                _l += 1
+            }
+            _x += 16
+        }
+        _y += 16
+    }
+    if _bad > 0 {
+        bs_stop("the basement area is not empty in this hideout (" + String(_bad) + " tiles in the way)")
+        return ""
+    }
+    let _state = "built"
+    if _ours == _cells {
+        _state = "ready"
+    } else {
+        if _ours > 0 {
+            bs_stop("the basement area is partly painted")
+            return ""
+        }
+        _y = bs_y1
+        while _y < bs_y2 {
+            let _x = bs_x1
+            while _x < bs_x2 {
+                TileSet("Walls_above", _x + 8, _y + 8, 0)
+                TileSet("Floor", _x + 8, _y + 8, _floor)
+                _x += 16
+            }
+            _y += 16
+        }
+    }
+    -- walls round the floor, and lights
+    if !_walls { return _state }
+    bs_walls_added = true
+    SolidAdd(bs_x1 - 16, bs_y1 - 16, bs_x2 + 16, bs_y1)
+    SolidAdd(bs_x1 - 16, bs_y2, bs_x2 + 16, bs_y2 + 16)
+    SolidAdd(bs_x1 - 16, bs_y1, bs_x1, bs_y2)
+    SolidAdd(bs_x2, bs_y1, bs_x2 + 16, bs_y2)
+    LightAdd(bs_x1 + 64, bs_light_y)
+    LightAdd(bs_x1 + 240, bs_light_y)
+    LightAdd(bs_x1 + 416, bs_light_y)
+    return _state
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The basement's slot instances
+-- ---------------------------------------------------------------------------------------------
+
+-- Counts obj_base_parent instances with a slot id of 7 or more: [this mod's, others']
+bs_count_slots = func() {
+    let _mine = 0
+    let _other = 0
+    let _n = bs_api.instance_number(bs_obj)
+    let _i = 0
+    while _i < _n {
+        let _inst = bs_api.instance_find(bs_obj, _i)
+        let _slot = bs_api.variable_instance_get(_inst, "slot")
+        if bs_api.is_real(_slot) {
+            if _slot >= bs_base_count {
+                if bs_api.variable_instance_get(_inst, "bs_owned") == true { _mine += 1 } else { _other += 1 }
+            }
+        }
+        _i += 1
+    }
+    return [_mine, _other]
+}
+
+bs_make_slots = func() {
+    let _k = 0
+    let _bad = 0
+    let _row = 0
+    while _row < ArrayLength(bs_slot_rows) {
+        let _col = 0
+        while _col < bs_slot_cols {
+            let _x = bs_slot_x0 + _col * bs_slot_dx
+            let _y = bs_slot_rows[_row]
+            let _slot = bs_base_count + _k
+            let _inst = bs_api.instance_create_depth(_x, _y, 0, bs_obj)
+            -- set the slot at once: the instance reads it from its next step on
+            bs_api.variable_instance_set(_inst, "slot", _slot)
+            bs_api.variable_instance_set(_inst, "visible", false)
+            bs_api.variable_instance_set(_inst, "bs_owned", true)
+            if bs_api.variable_instance_get(_inst, "slot") != _slot { _bad += 1 }
+            _k += 1
+            _col += 1
+        }
+        _row += 1
+    }
+    bs_log("made " + String(_k) + " basement slots, " + String(_bad) + " did not take their slot id")
+    return _bad == 0
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Hatches
+-- ---------------------------------------------------------------------------------------------
+
+if !ObjectExists("bs_hatch") {
+    ObjectCreate("bs_hatch")
+    ObjectSetType("bs_hatch", "obj_mod_generic")
+    -- A manhole with a ladder: one frame. (The snowy floor hatch tried first has 3 frames, which the
+    -- generic object played in a loop: it flashed.) Spawned at the hatch's centre and shifted so the
+    -- picture is centred there whatever the sprite's origin.
+    ObjectAddScript("bs_hatch", "create_event", func(_hatch) {
+        _hatch.sprite_index = s_tombino
+        _hatch.image_speed = 0
+        _hatch.image_index = 0
+        _hatch.depth = 400    -- just above the floor tiles, under people and furniture
+        _hatch.x = _hatch.x + _hatch.sprite_xoffset - _hatch.sprite_width / 2
+        _hatch.y = _hatch.y + _hatch.sprite_yoffset - _hatch.sprite_height / 2
+    })
+}
+
+bs_go_down = func(_id, _player) {
+    PlayerSetPosition(bs_land_down_x, bs_land_down_y)
+}
+
+bs_go_up = func(_id, _player) {
+    PlayerSetPosition(bs_land_up_x, bs_land_up_y)
+}
+
+bs_hatches = func(_visuals) {
+    InteractableAdd("bs_down", bs_down_x, bs_down_y, bs_hatch_radius, "Climb down to the basement", bs_go_down)
+    InteractableAdd("bs_up", bs_up_x, bs_up_y, bs_hatch_radius, "Climb up to the bunker", bs_go_up)
+    if _visuals {
+        ObjectSpawn("bs_hatch", bs_down_x, bs_down_y)
+        ObjectSpawn("bs_hatch", bs_up_x, bs_up_y)
+    }
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Setup, on every hideout entry
+-- ---------------------------------------------------------------------------------------------
+
+bs_setup = func(_from_init) {
+    bs_fail = ""
+    if !GameIsInHub() { return false }
+    bs_log("setup (" + RoomGetCurrent() + ", after a mods reload: " + bs_yes(_from_init) + ")")
+    if bs_get_api() == undefined { return false }
+    if !bs_resolve() { return false }
+    let _grow = bs_grow()
+    if _grow == "" { return false }
+    if _grow == "grown" {
+        -- the save was read with 7 slots: read it again, now with 15
+        bs_call("base_load")
+        bs_log("base reloaded with 15 slots")
+    }
+    let _changed = bs_tidy()
+    -- Walls and lights go when the room changes or the mods reload. enter_hub can fire again in the same
+    -- room (the player is re-made); then this mod's slots are still there and the walls too. (Not
+    -- checked on the lights themselves: the hideout switches off lights far from the player, and a
+    -- switched-off instance reads as gone.)
+    let _counts = bs_count_slots()
+    let _walls = true
+    if bs_walls_added and (_counts[0] == bs_extra) { _walls = false }
+    let _shell = bs_shell(_walls)
+    if _shell == "" {
+        -- the extra slots still count (their modules work), they just have no place in this hideout
+        if _changed {
+            bs_rebuild()
+            bs_call("scr_save_skill_and_base")
+        }
+        return false
+    }
+    if _counts[1] > 0 { return bs_stop(String(_counts[1]) + " slot objects of another mod or a patched game are in this hideout") }
+    if _counts[0] == 0 {
+        if !bs_make_slots() { bs_log("warning: some basement slots did not take their id") }
+    } else {
+        if _counts[0] != bs_extra { return bs_stop("found " + String(_counts[0]) + " of this mod's slots, expected 0 or 8") }
+    }
+    -- new slots lay out their furniture on their first step; slots that already exist (mods reloaded)
+    -- need a rebuild only if a slot was freed
+    if _changed {
+        bs_rebuild()
+        bs_call("scr_save_skill_and_base")
+    }
+    bs_hatches(_shell == "built")
+    bs_log("basement ready (" + _shell + ")")
+    return true
+}
+
+-- The game saves the player's place in the hideout and puts them back there. If they were in the
+-- basement and it cannot be set up now, bring them up to the bunker so they are not stuck in the dark.
+bs_rescue = func() {
+    let _p = GetInstanceOfObject("obj_player")
+    if InstanceExists(_p) {
+        if bs_in_basement(_p.x, _p.y) {
+            PlayerSetPosition(bs_land_up_x, bs_land_up_y)
+            bs_log("the player was in the basement, which is not set up: moved up to the bunker")
+        }
+    }
+}
+
+bs_on_enter_hub = func() {
+    if !bs_setup(false) {
+        if GameIsInHub() { bs_rescue() }
+    }
+}
+
+EventAssignFunction("enter_hub", bs_on_enter_hub)
+
+-- The basement lies in the right-hand part of r_hub, which the game counts as the shooting range.
+FilterAssignFunction("is_in_shooting_range", func(_value, _x, _y) {
+    if bs_in_basement(_x, _y) { return false }
+    return undefined
+})
+
+-- Mods reloaded while in the hideout: tiles, solids, lights and [F] rows are gone; the slot
+-- instances and arrays stay. Rebuild what is missing.
+if GameIsInHub() {
+    if !bs_setup(true) { bs_rescue() }
+}
+
+bs_log("loaded")

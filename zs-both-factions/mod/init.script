@@ -1,0 +1,496 @@
+-- Both Factions (No Patch) — ZERO Sievert 1.5.2, Mod API 5
+--
+-- Join the Green Army and the Crimson Corporation in one save, without patching data.win.
+--
+-- The game keeps ONE joined faction (global.faction_joined), and its functions cannot be replaced from a
+-- mod. So this mod keeps the pair itself (FileData joined_ga / joined_cc) and steers what the game reads:
+--   global.faction_joined   "" beside the leader you haven't joined (the Join row, the join page and
+--                           faction_join all want ""); beside a leader you joined, that faction; elsewhere the
+--                           joined faction whose armor you wear (uniform perk, greetings, body claims).
+--   global.end_game_all_friends   true once you joined a side: its only live reader is the reputation cap in
+--                           faction_add_rep. The game writes it to the save when an ending is chosen, so it is
+--                           off for the whole raid once the ending's room is there.
+--   reputation_changed      a drop with either faction is put back.
+--   map generation          quest flags are hidden for a few frames while one map piece is chosen (see df_map).
+-- What the game saves stays vanilla (one joined faction, or none when it saves beside the other leader).
+
+df_name = "Both Factions (No Patch)"    -- must match meta.ini name (the game's mod registry key)
+df_version = "v0.2.0"
+df_id = "both_factions_np"              -- must match meta.ini id
+
+df_ga = "Green Army"
+df_cc = "Crimson Corporation"
+df_near = 64            -- px between centres; the game's [F] range is 16 px between edges
+df_unjoined_max = 599   -- the game's own cap before joining (rep_amount_no_join 600, minus 1)
+df_rescue_rep = 260     -- just above hostile (250)
+
+df_api = undefined
+df_dead = false         -- stopped: nothing more is changed
+df_fn = {}
+df_obj = {}
+df_ready = false        -- this save's joined pair is loaded
+df_in_ga = false
+df_in_cc = false
+df_flag_mine = false    -- this mod turned end_game_all_friends on
+df_ending = false
+df_busy = false         -- this mod is writing reputation
+df_hidden = []          -- quest flags hidden during map generation: [kind, holder, key, value]
+
+-- co-op: the map changes are on only when every player has them (see df_coop_step)
+df_map_rule = 1         -- raise it when the map changes below differ from an older version's
+df_coop_wait = 0
+df_raid_rule = 0        -- the rule this raid's map was made with (0: the map changes were off)
+
+df_needed_api = ["variable_global_get", "variable_global_set", "asset_get_index", "method", "is_method", "is_array", "array_length", "array_set", "instance_number", "instance_find", "instance_exists", "variable_instance_get"]
+df_needed_fns = ["faction_set_rep", "faction_get_rep", "item_armor_get_faction", "train_skin_sync"]
+df_needed_objs = ["obj_leader_faction1", "obj_leader_faction2", "obj_leader_crimson_base", "obj_map_generator", "obj_quest_end_game"]
+
+df_log = func(_text) {
+    ModLog(df_version + " | " + _text)
+    ShowDebugMessage("[Both Factions] " + _text)
+}
+
+df_stop = func(_why) {
+    df_dead = true
+    df_log("stopped: " + _why)
+    return false
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The GML interface (as in Basement Slots and Quality of Life)
+-- ---------------------------------------------------------------------------------------------
+
+df_api_usable = func(_api) {
+    let _ok = IsStruct(_api)
+    let _i = 0
+    while _ok and (_i < ArrayLength(df_needed_api)) {
+        if StructGet(_api, df_needed_api[_i]) == undefined { _ok = false }
+        _i += 1
+    }
+    return _ok
+}
+
+df_find_owner = func(_registry) {
+    let _owner = undefined
+    if IsStruct(_registry) {
+        let _named = StructGet(_registry, df_name)
+        if IsStruct(_named) {
+            if StructGet(_named, "enabled") != false { _owner = _named }
+        }
+        if _owner == undefined {
+            let _names = StructGetNames(_registry)
+            let _i = 0
+            while (_i < ArrayLength(_names)) and (_owner == undefined) {
+                let _c = StructGet(_registry, _names[_i])
+                if IsStruct(_c) {
+                    let _events = StructGet(_c, "event_functions")
+                    if IsStruct(_events) {
+                        if StructGet(_events, "player_spawn") == df_on_spawn { _owner = _c }
+                    }
+                }
+                _i += 1
+            }
+        }
+    }
+    return _owner
+}
+
+df_get_api = func() {
+    if !StructExists(-(5), "Mods_Data") { return df_stop("the game's mod registry was not found") }
+    if !StructExists(-(5), "__katspeak_get_gml_interface") { return df_stop("the game's GML interface was not found") }
+    -- ScriptGet reads the current context's scripts: point it at the globals for a moment
+    StructSet(-(5), "__Mods_Context_Current", { scripts: -(5), mod_id: df_id, mod_name: df_name })
+    let _registry = ScriptGet("Mods_Data")
+    let _factory = ScriptGet("__katspeak_get_gml_interface")
+    let _shared = undefined
+    if StructExists(-(5), "gml") { _shared = ScriptGet("gml") }
+    let _owner = df_find_owner(_registry)
+    if _owner == undefined { return df_stop("this mod's entry in the mod registry was not found") }
+    StructSet(-(5), "__Mods_Context_Current", _owner)
+    let _api = undefined
+    if df_api_usable(_shared) {
+        _api = _shared
+    } else {
+        let _had3 = StructExists(-(5), "is_vec3")
+        let _had4 = StructExists(-(5), "is_vec4")
+        if !_had3 { StructSet(-(5), "is_vec3", 0) }
+        if !_had4 { StructSet(-(5), "is_vec4", 0) }
+        if _factory != undefined { _api = _factory() }
+        if !_had3 { StructRemove(-(5), "is_vec3") }
+        if !_had4 { StructRemove(-(5), "is_vec4") }
+    }
+    if !df_api_usable(_api) { return df_stop("the GML interface lacks a function this mod needs") }
+    df_api = _api
+    return true
+}
+
+df_lookup_fn = func(_name) {
+    let _f = df_api.variable_global_get(_name)
+    if !df_api.is_method(_f) {
+        _f = undefined
+        let _idx = df_api.asset_get_index(_name)
+        if _idx < 0 { _idx = df_api.asset_get_index("gml_Script_" + _name) }
+        if _idx >= 0 { _f = df_api.method(-(5), _idx) }
+    }
+    return _f
+}
+
+df_setup = func() {
+    if df_dead { return false }
+    if df_api != undefined { return true }
+    if !df_get_api() { return false }
+    let _ok = true
+    if df_lookup_fn("dual_factions_state") != undefined {
+        _ok = df_stop("the game is patched by Dual Factions, which does the same job")
+    }
+    let _i = 0
+    while _ok and (_i < ArrayLength(df_needed_fns)) {
+        let _f = df_lookup_fn(df_needed_fns[_i])
+        if _f == undefined { _ok = df_stop("game function not found: " + df_needed_fns[_i]) }
+        StructSet(df_fn, df_needed_fns[_i], _f)
+        _i += 1
+    }
+    _i = 0
+    while _ok and (_i < ArrayLength(df_needed_objs)) {
+        let _o = df_api.asset_get_index(df_needed_objs[_i])
+        if _o < 0 { _ok = df_stop("game object not found: " + df_needed_objs[_i]) }
+        StructSet(df_obj, df_needed_objs[_i], _o)
+        _i += 1
+    }
+    return _ok
+}
+
+df_rep = func(_faction) {
+    let _f = df_fn.faction_get_rep
+    let _r = _f("Player", _faction)
+    if _r == undefined { return 0 }
+    return _r
+}
+
+-- The game's uncapped setter. It fires reputation_changed itself: df_busy keeps this mod out of it.
+df_set_rep = func(_faction, _value) {
+    let _f = df_fn.faction_set_rep
+    df_busy = true
+    _f("Player", _faction, _value)
+    df_busy = false
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Quest state
+-- ---------------------------------------------------------------------------------------------
+
+-- The active entry of a quest in global.quest_state, or undefined
+df_quest_entry = func(_id) {
+    let _qs = df_api.variable_global_get("quest_state")
+    let _found = undefined
+    if df_api.is_array(_qs) {
+        let _n = df_api.array_length(_qs)
+        let _i = 0
+        while (_i < _n) and (_found == undefined) {
+            let _e = _qs[_i]
+            if IsStruct(_e) {
+                if StructGet(_e, "id") == _id { _found = _e }
+            }
+            _i += 1
+        }
+    }
+    return _found
+}
+
+df_active = func(_id) {
+    return df_quest_entry(_id) != undefined
+}
+
+-- An ending can be chosen in this raid: its object is there. Kept until the next room.
+df_check_ending = func() {
+    if !df_ending {
+        if df_api.instance_number(df_obj.obj_quest_end_game) > 0 {
+            df_ending = true
+            df_log("the ending's room is near: the reputation cap is the game's own for this raid")
+        }
+    }
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The joined pair
+-- ---------------------------------------------------------------------------------------------
+
+df_joined = func(_faction) {
+    if _faction == df_ga { return df_in_ga }
+    if _faction == df_cc { return df_in_cc }
+    return false
+}
+
+df_join = func(_faction) {
+    if _faction == df_ga {
+        df_in_ga = true
+        FileDataWrite("joined_ga", 1)
+    } else {
+        df_in_cc = true
+        FileDataWrite("joined_cc", 1)
+    }
+}
+
+df_is_pair = func(_faction) {
+    if _faction == df_ga { return true }
+    return _faction == df_cc
+}
+
+df_flag = func(_on) {
+    if _on {
+        if df_api.variable_global_get("end_game_all_friends") != true {
+            df_api.variable_global_set("end_game_all_friends", true)
+            df_flag_mine = true
+        }
+    } else {
+        if df_flag_mine { df_api.variable_global_set("end_game_all_friends", false) }
+        df_flag_mine = false
+    }
+}
+
+-- Read this save's pair. Runs on the player's first step in a room, when the game has loaded its own
+-- faction data (player_spawn can come before that).
+df_load = func() {
+    df_ending = false
+    df_flag_mine = false     -- the room load read end_game_all_friends from the save again
+    df_in_ga = (FileDataRead("joined_ga", 0) == 1)
+    df_in_cc = (FileDataRead("joined_cc", 0) == 1)
+    let _cur = df_api.variable_global_get("faction_joined")
+    if df_is_pair(_cur) {
+        if !df_joined(_cur) { df_join(_cur) }
+    }
+    df_ready = true
+    if df_in_cc {
+        if df_rep(df_ga) < df_rescue_rep { df_set_rep(df_ga, df_rescue_rep) }
+    }
+    if df_in_ga {
+        if df_rep(df_cc) < df_rescue_rep { df_set_rep(df_cc, df_rescue_rep) }
+    }
+    df_log("loaded: Green Army " + String(df_in_ga) + " (" + String(df_rep(df_ga)) + "), Crimson " + String(df_in_cc) + " (" + String(df_rep(df_cc)) + "), game says '" + String(_cur) + "'")
+}
+
+df_close_to = func(_object, _x, _y) {
+    let _o = StructGet(df_obj, _object)
+    let _n = df_api.instance_number(_o)
+    let _i = 0
+    let _hit = false
+    while _i < _n {
+        let _inst = df_api.instance_find(_o, _i)
+        let _dx = df_api.variable_instance_get(_inst, "x") - _x
+        let _dy = df_api.variable_instance_get(_inst, "y") - _y
+        if (_dx * _dx + _dy * _dy) < (df_near * df_near) { _hit = true }
+        _i += 1
+    }
+    return _hit
+}
+
+-- What global.faction_joined should be now (only once a side is joined)
+df_wanted = func(_inst, _cur) {
+    let _leader = ""
+    if df_close_to("obj_leader_faction1", _inst.x, _inst.y) { _leader = df_ga }
+    if df_close_to("obj_leader_crimson_base", _inst.x, _inst.y) { _leader = df_cc }
+    if df_close_to("obj_leader_faction2", _inst.x, _inst.y) { _leader = df_cc }
+    if _leader != "" {
+        if df_joined(_leader) { return _leader }
+        return ""
+    }
+    let _armor_faction = df_fn.item_armor_get_faction
+    let _worn = _armor_faction(_inst.armor_now)
+    if df_is_pair(_worn) {
+        if df_joined(_worn) { return _worn }
+    }
+    if df_is_pair(_cur) { return _cur }
+    if df_in_ga { return df_ga }
+    return df_cc
+}
+
+df_player_step = func(_inst) {
+    if df_dead { return undefined }
+    if !df_ready {
+        if !df_setup() { return undefined }
+        df_load()
+    }
+    df_coop_step()
+    let _cur = df_api.variable_global_get("faction_joined")
+    if df_is_pair(_cur) {
+        if !df_joined(_cur) {
+            -- this mod only ever writes a joined faction or "": the game has just joined this one
+            df_join(_cur)
+            df_log("joined: " + _cur)
+            let _sync = df_fn.train_skin_sync
+            _sync()
+        }
+    }
+    if !(df_in_ga or df_in_cc) { return undefined }
+    df_check_ending()
+    df_flag(!df_ending)
+    let _want = df_wanted(_inst, _cur)
+    if _want != _cur { df_api.variable_global_set("faction_joined", _want) }
+}
+
+df_on_rep = func(_faction, _old, _new) {
+    if df_busy or df_dead { return undefined }
+    if !df_is_pair(_faction) { return undefined }
+    if !df_setup() { return undefined }
+    if _new < _old {
+        df_set_rep(_faction, _old)
+    } else {
+        -- the lifted cap is for joined factions: the other one still stops where the game stops it
+        if df_flag_mine and !df_joined(_faction) and (_old <= df_unjoined_max) and (_new > df_unjoined_max) {
+            df_set_rep(_faction, df_unjoined_max)
+        }
+    }
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Map generation. obj_map_generator does one numbered state every 3 frames; draw_gui runs in between.
+--   In co-op every machine builds the map itself, from the host's list of the squad's quests: the game puts
+--   that list in the same globals at state 0 and takes it out after state 20. So the same flags hidden on
+--   every machine give everyone the same map, and flags hidden on only some machines would not.
+--   state 1    Zakov: a finished outpost replaces the construction site, where the other side's outpost
+--              quest places its GPS / camera. Finished ones are hidden while either quest is active (in a
+--              squad one player can have a quest that another has finished).
+--   state 13   indoor areas: the mall's quest base is built once per quest flag, so two flags stack two
+--              buildings on one spot. Only one flag is left visible.
+-- The flags are back before quest targets are placed (state 14), and before there is a player.
+-- ---------------------------------------------------------------------------------------------
+
+df_hide_done = func(_id) {
+    let _p = df_api.variable_global_get("quest_line_progress")
+    if IsStruct(_p) {
+        ArrayPush(df_hidden, [_p, _id, StructGet(_p, _id)])
+        StructSet(_p, _id, false)
+    }
+}
+
+df_hide_active = func(_id) {
+    let _e = df_quest_entry(_id)
+    while _e != undefined {
+        ArrayPush(df_hidden, [_e, "id", _id])
+        StructSet(_e, "id", "")
+        _e = df_quest_entry(_id)
+    }
+}
+
+df_unhide = func() {
+    let _i = 0
+    while _i < ArrayLength(df_hidden) {
+        let _h = df_hidden[_i]
+        StructSet(_h[0], _h[1], _h[2])
+        _i += 1
+    }
+    df_hidden = []
+}
+
+df_hide_zakov = func() {
+    if df_active("zakov_outpost_ga") or df_active("zakov_outpost_cc") {
+        if QuestIsComplete("zakov_outpost_cc") { df_hide_done("zakov_outpost_cc") }
+        if QuestIsComplete("zakov_outpost_ga") { df_hide_done("zakov_outpost_ga") }
+    }
+}
+
+df_hide_mall = func() {
+    let _cctv = df_active("place_CCTV_mall")
+    let _raid = df_active("target_ga_mall_base")
+    let _kill = df_active("kill_assassins")
+    let _cc_base = QuestIsComplete("target_ga_mall_base")
+    let _ga_base = QuestIsComplete("kill_assassins")
+    -- the assassins' spawners need their quest visible; the other quests' targets don't look at the flags here
+    if _cctv and (_kill or _raid) { df_hide_active("place_CCTV_mall") }
+    if _raid and _kill { df_hide_active("target_ga_mall_base") }
+    if _ga_base and (_cctv or _raid or _kill) { df_hide_done("kill_assassins") }
+    if _cc_base and (_cctv or _raid or _kill or _ga_base) { df_hide_done("target_ga_mall_base") }
+}
+
+-- Every player says in the hideout which map changes their mod has; the host switches them on for the
+-- squad when all have the same. The answer stays as it is during a raid, so every machine reads the same.
+-- The game clears it when the last guest drops out, also in a raid that guest can rejoin: the host then
+-- gives the rule its map was made with again.
+df_coop_step = func() {
+    df_coop_wait -= 1
+    if df_coop_wait > 0 { return undefined }
+    df_coop_wait = 15
+    if !GameIsInHub() {
+        if CoopIsAuthority() {
+            if CoopStateGet("map_rule", -1) == -1 { CoopStateSet("map_rule", df_raid_rule) }
+        }
+    } else {
+        if CoopPlayerStateGet(CoopGetLocalSlot(), "map_rule", 0) != df_map_rule { CoopPlayerStateSet("map_rule", df_map_rule) }
+        if CoopIsAuthority() {
+            let _slots = CoopGetPlayers()
+            let _rule = df_map_rule
+            let _i = 0
+            while _i < ArrayLength(_slots) {
+                if CoopPlayerStateGet(_slots[_i], "map_rule", 0) != df_map_rule { _rule = 0 }
+                _i += 1
+            }
+            if CoopStateGet("map_rule", -1) != _rule {
+                CoopStateSet("map_rule", _rule)
+                if CoopIsActive() {
+                    if _rule == 0 { df_log("co-op: a player doesn't have this version of the mod, the map changes are off") }
+                    else { df_log("co-op: everyone has the mod, the map changes are on") }
+                }
+            }
+        }
+    }
+}
+
+df_map_on = func() {
+    if CoopIsActive() { return CoopStateGet("map_rule", 0) == df_map_rule }
+    return true
+}
+
+df_map_step = ""    -- which part of generation the hidden flags are for: "", "zakov0", "zakov1", "mall", "between"
+
+df_map = func() {
+    if df_dead or (df_api == undefined) { return undefined }
+    let _o = df_obj.obj_map_generator
+    let _state = -1
+    if df_api.instance_number(_o) > 0 { _state = df_api.variable_instance_get(df_api.instance_find(_o, 0), "state") }
+    let _step = ""
+    if _state >= 0 {
+        _step = "between"
+        -- two steps: in co-op the host's quest list arrives during state 0
+        if _state == 0 { _step = "zakov0" }
+        if _state == 1 { _step = "zakov1" }
+        if (_state == 12) or (_state == 13) { _step = "mall" }
+    }
+    if _step != df_map_step {
+        df_map_step = _step
+        df_unhide()
+        -- decided once per map: players can drop out while it is being made
+        if _step == "zakov0" {
+            df_raid_rule = 0
+            if df_map_on() { df_raid_rule = df_map_rule }
+        }
+        if df_raid_rule == df_map_rule {
+            if (_step == "zakov0") or (_step == "zakov1") { df_hide_zakov() }
+            if _step == "mall" { df_hide_mall() }
+            if ArrayLength(df_hidden) > 0 { df_log("map, " + _step + ": " + String(ArrayLength(df_hidden)) + " quest flags hidden") }
+        }
+    }
+}
+
+-- ---------------------------------------------------------------------------------------------
+
+df_on_spawn = func() {
+    df_ready = false
+    df_setup()
+}
+
+EventAssignFunction("player_spawn", df_on_spawn)
+EventAssignFunction("enter_hub", df_on_spawn)
+EventAssignFunction("reputation_changed", df_on_rep)
+EventAssignFunction("draw_gui", df_map)
+EventAssignFunction("mod_unload", func() {
+    if df_api != undefined {
+        df_unhide()
+        df_flag(false)
+    }
+    -- this machine no longer changes maps: tell the squad
+    CoopPlayerStateSet("map_rule", 0)
+    if CoopIsAuthority() { CoopStateSet("map_rule", 0) }
+})
+ObjectAddScript("obj_player", "step_begin_event", df_player_step)
+
+df_log("loaded " + df_version)
