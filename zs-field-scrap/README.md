@@ -13,7 +13,7 @@ During a raid (or anywhere outside the hideout), with the Forge at level 3 or mo
 2. Pick **Scrap**. It is gone at once, without a question; the scrap (and a gun's parts and rounds) is in
    your bag: "Scrapped AK-74: +69 Scrap weapon, and its 2 parts and 30 rounds back."
 
-- **Forge:** below level 3 there is no Scrap row in a raid, as in the game.
+- **Forge:** below level 3 there is no Scrap row in a raid, as in the game (see Options).
 - **Amount:** what the game gives in a raid: half the hideout amount, three quarters with the Forge at
   level 4. A stack is scrapped whole. The most one scrap gives is 999.
 - **Parts and rounds (guns only):** every part on the gun comes back, the gun's default parts (stock, magazine, ...)
@@ -42,6 +42,17 @@ During a raid (or anywhere outside the hideout), with the Forge at level 3 or mo
   Translation Revision mod's Korean too). The log is always English.
 - **Hideout:** the mod's Scrap is taken away and the game's own Scrap (with its popup) works as always.
 
+## Options
+
+Both are off at first; then the mod keeps to the game's own rules.
+
+- **No Forge needed:** scrap in raids at any Forge level.
+- **100% scrap:** a raid gives the full hideout amount. The mod works it out itself and checks its sum against the
+  game's on every scrap; if they ever differ (a game update), you get the game's raid amount and the log says so.
+
+Click them on the title screen, top right (with a gamepad: the Extras page). They are kept on your PC for all
+saves. In co-op the host's choice counts for everyone, and the host can also change them in Server Settings.
+
 If the mod can't find the game's scrap functions or its item list (a game update), it adds no
 Scrap rows and says "Field Scrap is off: ..." once; the game's own Scrap is still there.
 
@@ -54,7 +65,7 @@ Copy `mod/` to `<game>/Mods/Field Scrap/` and enable **Field Scrap** in the game
 The mod logs to `%LOCALAPPDATA%\ZERO_Sievert\mod_logs\field_scrap.log` (with `FS_PROBE` on).
 
 1. With the Forge below level 3: no Scrap row in a raid; the log says `the Forge is below level 3`.
-2. At level 3, the log has `loaded v0.5.1`, `probe: inventory_add_item found: 1` and `Scrap row on N items`.
+2. At level 3, the log has `loaded v0.6.0`, `probe: inventory_add_item found: 1` and `Scrap row on N items`.
 3. Scrap a gun with a scope from a crate: one click, no popup; the scope and rounds are in your bag.
 4. With a part-filled stack of that scrap in the bag, scrap again: the stack grows, on screen too, and the
    counts are still right after closing and opening the inventory.
@@ -62,6 +73,8 @@ The mod logs to `%LOCALAPPDATA%\ZERO_Sievert\mod_logs\field_scrap.log` (with `FS
 6. **Scrap with parts** on a gun with a scope: weapon and material scrap, the rounds, no scope.
 7. In the hideout, Scrap opens the game's own "Scrap item?" popup.
 8. Co-op: as a guest, Scrap on a crate's item is refused; on your own it works.
+9. On the title screen, click both options. In a raid with the Forge below level 3, a gun gives the hideout amount;
+   restart the game and the buttons still say ON.
 
 ## Development
 

@@ -1294,7 +1294,173 @@ class FieldScrapTests(Base):
 
     def test_the_load_line_names_the_version(self):
         g = self.game()
-        self.assertTrue(any(l.endswith("loaded v0.5.1") for l in g.logs), g.logs)
+        self.assertTrue(any(l.endswith("loaded v0.6.0") for l in g.logs), g.logs)
+
+
+def hideout_amount(g, loot, kind):
+    room, g.room = g.room, "r_hub"
+    try:
+        return max(1, min(999, g.g_scrap_get_quantity(kind, loot)))
+    finally:
+        g.room = room
+
+
+class OptionTests(Base):
+    """The two options: off at first, then as v0.5.1; the other tests all run with both off."""
+    ON = {"no_forge": "field_scrap:no_forge", "full": "field_scrap:full_amount"}
+
+    def with_on(self, *keys, **kw):
+        g = self.game(saved_settings={self.ON[k]: True for k in keys}, **kw)
+        return g
+
+    def test_both_are_off_at_first(self):
+        g = self.game()
+        self.assertEqual([d["default"] for d in g.settings.values()], [False, False])
+        self.assertEqual(sorted(g.settings), sorted(self.ON.values()))
+        self.assertEqual(g.labels(), ["Field Scrap: No Forge needed [OFF]", "Field Scrap: 100% scrap [OFF]"])
+        g.base_level[8] = 2
+        g.enter_raid()
+        self.assertEqual(rows(g), [])
+        self.ok(g)
+
+    def test_no_forge_gives_the_rows_at_any_level_and_the_raid_amount(self):
+        for level in (0, 1, 2, 3, 4):
+            g = self.with_on("no_forge")
+            g.base_level[8] = level
+            g.enter_raid()
+            self.assertEqual(rows(g), SCRAPPABLE)
+            ak = gun("ak74")
+            g.bag = [ak]
+            g.open_inventory()
+            want = field_amount(g, ak)
+            self.scrap(g, ak)
+            self.assertEqual(g.count("scrap_weapon"), want)
+            self.ok(g)
+
+    def test_full_amount_alone_still_needs_the_forge(self):
+        g = self.with_on("full")
+        g.base_level[8] = 2
+        g.enter_raid()
+        self.assertEqual(rows(g), [])
+
+    def test_full_amount_gives_the_hideout_amount_for_every_type(self):
+        for item in ("ak74", "gun_material", "mod_scope_pso", "vest_6b2", "canned_meat", "bandage", "ammo_545x39", "bolts"):
+            for level, dur, q in ((0, 100, 1), (3, 37, 3), (4, 81, 4)):
+                g = self.with_on("no_forge", "full")
+                g.base_level[8] = level
+                g.G["sk_k"][68] = 1.4
+                g.skills.add("scraplord")
+                g.bag_cells = 400
+                g.enter_raid()
+                kind = ITEMS[item][1]
+                loot = gun(item, durability=float(dur)) if ITEMS[item][0] == "weapon" else loot_of(item, quantity=q, durability=dur)
+                g.bag = [loot]
+                g.open_inventory()
+                want = hideout_amount(g, loot, kind)
+                self.assertGreater(want, field_amount(g, loot, kind) - 1)
+                self.scrap(g, loot)
+                self.assertEqual(g.count("scrap_" + kind), want, (item, level, dur, q))
+                self.assertFalse([l for l in g.logs if "raid amount given" in l])
+                self.ok(g)
+
+    def test_full_amount_counts_for_each_part_too(self):
+        g = self.with_on("full")
+        g.enter_raid()
+        ak = gun("ak74", mods={"scope": "mod_scope_pso"})
+        g.bag = [ak]
+        g.open_inventory()
+        want = hideout_amount(g, ak, "weapon")
+        part = hideout_amount(g, loot_of("mod_scope_pso"), "material")
+        self.scrap_all(g, ak)
+        self.assertEqual((g.count("scrap_weapon"), g.count("scrap_material")), (want, part))
+        self.ok(g)
+
+    def test_full_amount_falls_back_to_the_games_amount(self):
+        # the game's sum changed; a value can't be read; a function is gone
+        def changed(g):
+            old = g.G["scrap_get_quantity"].fn
+            g.G["scrap_get_quantity"].fn = lambda t, l: old(t, l) + 7
+        def no_bonus(g):
+            g.G["sk_k"] = None
+        for spoil, kw, want in ((changed, {}, 7), (None, {"missing_fns": ["item_get_value"]}, 0)):
+            g = self.with_on("full", **kw)
+            if spoil:
+                spoil(g)
+            g.enter_raid()
+            ak = gun("ak74")
+            g.bag = [ak]
+            g.open_inventory()
+            field = field_amount(g, ak) + want
+            self.scrap(g, ak)
+            self.assertEqual(g.count("scrap_weapon"), field)
+            self.assertTrue([l for l in g.logs if "raid amount given" in l], g.logs)
+            self.ok(g)
+
+    def test_a_button_changes_its_option_for_every_save(self):
+        g = Game(strict_and_or=self.STRICT)           # on the title screen
+        g.press("full_amount")
+        self.assertEqual(g.labels(), ["Field Scrap: No Forge needed [OFF]", "Field Scrap: 100% scrap [ON]"])
+        self.assertEqual(g.saved_settings, {self.ON["full"]: True})
+        g.press("no_forge")
+        g.press("full_amount")
+        self.assertEqual(g.labels(), ["Field Scrap: No Forge needed [ON]", "Field Scrap: 100% scrap [OFF]"])
+        g.reload_mods()
+        self.assertEqual(g.labels(), ["Field Scrap: No Forge needed [ON]", "Field Scrap: 100% scrap [OFF]"])
+        self.assertEqual(g.code_failures, [])
+
+    def test_labels_come_right_when_the_settings_load_after_the_mod(self):
+        g = Game(strict_and_or=self.STRICT, saved_settings={self.ON["full"]: True}, settings_ready=False)
+        self.assertIn("Field Scrap: 100% scrap [OFF]", g.labels())
+        g.press("full_amount")                         # refused: the game isn't ready
+        self.assertEqual(g.saved_settings, {self.ON["full"]: True})
+        g.settings_ready = True
+        g.fire("draw_gui")
+        self.assertIn("Field Scrap: 100% scrap [ON]", g.labels())
+        g.press("full_amount")
+        self.assertIn("Field Scrap: 100% scrap [OFF]", g.labels())
+        self.assertEqual(g.code_failures, [])
+
+    def test_a_guest_has_the_hosts_choice_not_its_own(self):
+        g = self.with_on("full")
+        g.coop_active, g.coop_host = True, False
+        g.base_level[8] = 2
+        g.enter_raid()
+        self.assertEqual(rows(g), [])
+        g.host_sets(self.ON["no_forge"], True)        # arrives during the raid
+        g.step(0.5)
+        self.assertEqual(rows(g), SCRAPPABLE)
+        ak = gun("ak74")
+        g.bag = [ak]
+        g.open_inventory()
+        want = field_amount(g, ak)                     # its own 100% doesn't count
+        self.scrap(g, ak)
+        self.assertEqual(g.count("scrap_weapon"), want)
+        g.host_sets(self.ON["no_forge"], False)
+        g.step(0.5)
+        self.assertEqual(rows(g), [])
+        self.assertFalse(any(a == ALL for a, m, c in g.actions))
+        self.ok(g)
+
+    def test_a_change_in_the_hideout_adds_no_rows_there(self):
+        g = self.game()
+        g.press("no_forge")
+        g.step(1)
+        self.assertEqual(mine(g), [])
+        self.ok(g)
+
+    def test_the_options_are_in_the_players_language(self):
+        for lang, want in (("korean", ["대장간 없이 사용", "폐기물 100%", "꺼짐"]), ("corean", ["대장간 없이 사용", "폐기물 100%", "꺼짐"]),
+                           ("chinese_simplified", ["无需锻造台", "100%废料", "关"]), ("german", ["No Forge needed", "100% scrap", "OFF"])):
+            g = Game(strict_and_or=self.STRICT, lang=lang)
+            self.assertEqual(g.labels(), ["Field Scrap: %s [%s]" % (w, want[2]) for w in want[:2]])
+            self.assertEqual([d["label"] for d in g.settings.values()], ["Field Scrap: " + w for w in want[:2]])
+            g.set_language("english")
+            self.assertEqual(g.labels()[0], "Field Scrap: No Forge needed [OFF]")
+            self.assertEqual(g.code_failures, [])
+
+
+class OptionNoShortCircuit(OptionTests):
+    STRICT = True
 
 
 # The player's texts in each language: the names the game gives the items, then what each scene in

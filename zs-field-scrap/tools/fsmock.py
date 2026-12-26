@@ -111,7 +111,7 @@ def gun(item, durability=100.0, mods=None, ammo=None, ammo_q=0, x=0.0, y=0.0, pl
 
 class Game:
     def __init__(self, strict_and_or=False, no_bridge=False, missing_fns=(), registry_key=MOD_NAME,
-                 shared_gml=False, factory_throws=0, lang="english"):
+                 shared_gml=False, factory_throws=0, lang="english", saved_settings=None, settings_ready=True):
         self.strict_and_or = strict_and_or
         self.no_bridge = no_bridge
         self.missing_fns = set(missing_fns)
@@ -152,6 +152,12 @@ class Game:
         self.take_refuses = False    # LootTake says no (a place the docs don't list, a screen change)
         self.files = {}
         self.saves = {}
+        # the co-op server settings (kept on this PC, for every save) and the title-screen buttons
+        self.settings = {}           # full key: the registered definition
+        self.saved_settings = {} if saved_settings is None else saved_settings
+        self.settings_ready = settings_ready   # False: the game has not read its settings yet
+        self.host_settings = {}      # what the host has, for a guest
+        self.buttons = {}            # id: (label, press)
         # the mod's runtime
         self.logs = []
         self.notices = []
@@ -505,6 +511,16 @@ class Game:
         finally:
             self.G["__Mods_Context_Current"] = prior
 
+    def call(self, fn, *args):
+        prior = self.G["__Mods_Context_Current"]
+        self.G["__Mods_Context_Current"] = self._entry()
+        try:
+            self.env.call(fn, *args)
+        except (GmlError, MockError, catspeak.CatspeakError) as exc:
+            self.code_failures.append("call: %s" % exc)
+        finally:
+            self.G["__Mods_Context_Current"] = prior
+
     def step(self, seconds=1.0):
         """Run the game for a while: timers tick (not in the menu, nor without a player)."""
         steps = int(round(seconds * 60))
@@ -536,7 +552,38 @@ class Game:
         self.lang = lang
         self.fire("language_changed", lang)
 
+    # -- the co-op server settings and the title-screen buttons
+    def host_value(self, key):
+        d = self.settings.get(key)
+        if d is None:
+            return None
+        v = self.saved_settings.get(key, d["default"]) if self.settings_ready else d["default"]
+        return v
+
+    def setting(self, key):
+        """CoopGetSetting: a guest has the host's values."""
+        if key not in self.settings:
+            return None
+        if self.coop_active and not self.coop_host:
+            return self.host_settings.get(key, self.settings[key]["default"])
+        return self.host_value(key)
+
+    def host_sets(self, key, value):
+        """The host's choice reaches this guest."""
+        old = self.setting(key)
+        self.host_settings[key] = value
+        if old != value:
+            self.fire("coop_setting_changed", key, old, value)
+
+    def press(self, button):
+        self.buttons[button][1](button)
+
+    def labels(self):
+        return [b[0] for b in self.buttons.values()]
+
     def reload_mods(self):
+        self.settings = {}
+        self.buttons = {}
         self.actions = []
         self.timers = {}
         self.events = {}
@@ -722,6 +769,37 @@ class Game:
                 return True
             return g.space_for(i, q)
 
+        def own(key):
+            return key if ":" in key else MOD_ID + ":" + key
+
+        def setting_register(env, key, d):
+            if own(key) in g.settings:
+                raise MockError("setting %r is already registered" % key)
+            if not isinstance(d, dict) or not d.get("values") or d.get("default") not in d["values"]:
+                raise MockError("bad setting %r" % (d,))
+            g.settings[own(key)] = d
+            return True
+
+        def setting_set(env, key, v):
+            k = own(key)
+            if (g.coop_active and not g.coop_host) or k not in g.settings or not g.settings_ready:
+                return False
+            if v not in g.settings[k]["values"]:
+                return False
+            old = g.host_value(k)
+            if old != v:
+                g.saved_settings[k] = v
+                g.fire("coop_setting_changed", k, old, v)
+            return True
+
+        def button_add(env, i, label, fn):
+            if not isinstance(label, str) or len(label) > 48:
+                raise MockError("button label %r" % (label,))
+            if i not in g.buttons and len(g.buttons) >= 4:
+                raise MockError("too many buttons")
+            g.buttons[i] = (label, lambda key: g.call(fn, key))
+            return True
+
         def timer_exists(env, h):
             return isinstance(h, (int, float)) and int(h) in g.timers
 
@@ -793,6 +871,10 @@ class Game:
             "CoopIsActive": lambda env: g.coop_active,
             "CoopIsHost": lambda env: (not g.coop_active) or g.coop_host,
             "CoopNotice": notice,
+            "CoopSettingRegister": setting_register,
+            "CoopGetSetting": lambda env, k: g.setting(own(k)),
+            "CoopSettingSet": setting_set,
+            "MainMenuButtonAdd": button_add,
             "EventAssignFunction": event_assign,
             "TimerCreate": timer_create,
             "TimerExists": timer_exists,

@@ -24,6 +24,11 @@
 --     part for what it gives when scrapped on its own; the rounds come back.
 --   * scrapping something in a full bag works when its own cells are enough for the scrap.
 -- In the hideout the mod's rows are removed and the game's own Scrap works as always.
+-- Two options, both off at first (then everything is as above):
+--   no_forge      the rows are there in a raid whatever the Forge's level
+--   full_amount   a raid gives the hideout amount (100%)
+-- They are the game's co-op server settings (CoopSettingRegister): kept on this PC for every save, and in
+-- co-op the host's count for the squad. A title-screen button changes each one, for solo players too.
 --
 -- The game's scrap functions are reached through its undocumented GML interface
 -- (__katspeak_get_gml_interface), as Quality of Life and Basement Slots do. If any of them is
@@ -33,7 +38,7 @@
 
 FS_NAME = "Field Scrap"          -- must match meta.ini name (the game's mod registry key)
 FS_ID = "field_scrap"            -- must match meta.ini id (ModLog writes mod_logs/<id>.log)
-FS_VERSION = "v0.5.1"            -- as meta.ini says
+FS_VERSION = "v0.6.0"            -- as meta.ini says
 FS_ACTION = "Scrap"              -- the game's own row name: the two rows show as one
 FS_ALL = "Scrap with parts"      -- the second row on guns: the parts are scrapped too
 FS_ALL_KO = "부착물까지 스크랩"  -- the same row in Korean (the game's Scrap row there: 스크랩)
@@ -45,6 +50,7 @@ FS_DELIVER_TICKS = 4             -- leftovers are tried every second
 FS_HOVER_TICKS = 20              -- the hovered item tells where a picked item is for 5 s
 FS_PROBE = true                  -- log what the game gives and does (for the first test in game)
 FS_FORGE = 8                     -- the Forge's base module id (base_module_get_level)
+FS_SK_RECYCLING = 68             -- sk_k index of the Recycling bonus
 FS_FORGE_MIN = 3                 -- the level that allows scrapping in a raid (the game: above 2)
 -- places that are the player's own: a co-op guest may scrap only from these
 -- places an item is never scrapped from (the hover event's names for a trader's and the stash's items,
@@ -67,10 +73,13 @@ fs_id_set = {}                   -- the item ids they name
 fs_cat_set = {}                  -- the categories they name
 fs_all_row = ""                  -- the name the game has the "Scrap with parts" row under ("": no row)
 fs_timer = -1
+fs_button_sig = ""               -- what the title-screen buttons say now
 
 fs_needed_api = ["variable_global_get", "asset_get_index", "method", "is_method"]
 fs_needed_fns = ["scrap_get_quantity", "scrap_get_item", "item_get_scrap", "base_module_get_level"]
 fs_optional_fns = ["ui_inventory_check_weight", "ux_confirm_open", "inventory_write_to_db", "inventory_add_item"]
+-- read only for the full_amount option
+fs_full_fns = ["item_get_value", "item_get_weight", "loot_get_durability", "skill_hunter_obtained"]
 
 fs_log = func(_text) {
     ModLog(FS_VERSION + " | " + _text)
@@ -245,26 +254,110 @@ fs_ready = func() {
         if ( FS_PROBE ) { fs_log("probe: " + fs_optional_fns[_i] + " found: " + String(_f != undefined)) }
         _i += 1
     }
+    _i = 0
+    while ( _i < ArrayLength(fs_full_fns) ) {
+        let _f = fs_lookup_fn(fs_full_fns[_i])
+        if ( _f != undefined ) { StructSet(fs_fn, fs_full_fns[_i], _f) }
+        _i += 1
+    }
     fs_fail = ""
     fs_log("found the game's scrap functions")
     return true
 }
 
--- The game allows scrapping in a raid: the Forge is at level 3 or more.
+-- An option is on ("no_forge", "full_amount"). In co-op this is the host's choice.
+fs_opt = func(_key) {
+    return CoopGetSetting(_key) == true
+}
+
+-- Scrapping in a raid is allowed: the Forge is at level 3 or more, as in the game, or the option is on.
 fs_unlocked = func() {
+    if ( fs_opt("no_forge") ) { return true }
     let _f = StructGet(fs_fn, "base_module_get_level")
     let _lv = _f(FS_FORGE)
     if ( IsNumber(_lv) == false ) { return false }
     return _lv >= FS_FORGE_MIN
 }
 
--- What the game gives here for the whole stack (scrap_get_quantity, clamped as its caller does);
--- 0 when it says no number.
+-- The Recycling bonus (global.sk_k[68]); undefined when it can't be read.
+fs_recycling = func() {
+    let _k = fs_api.variable_global_get("sk_k")
+    if ( IsArray(_k) == false ) { return undefined }
+    if ( ArrayLength(_k) <= FS_SK_RECYCLING ) { return undefined }
+    return _k[FS_SK_RECYCLING]
+}
+
+-- 1, plus the Scrap Lord bonus when the player has it; undefined when it can't be read.
+fs_scraplord = func() {
+    let _has = StructGet(fs_fn, "skill_hunter_obtained")
+    if ( _has("scraplord") != true ) { return 1 }
+    let _d = fs_api.variable_global_get("skills_hunter_data")
+    if ( IsStruct(_d) == false ) { return undefined }
+    let _s = StructGet(_d, "scraplord")
+    if ( IsStruct(_s) == false ) { return undefined }
+    let _m = StructGet(_s, "scrapped_material_multiplier")
+    if ( IsNumber(_m) == false ) { return undefined }
+    return 1 + _m
+}
+
+-- The game's sum (scrap_get_quantity, in its order of operations) with field factor _f. For ammo the
+-- quantity is inside the rounding, for the others outside. undefined for a type this mod doesn't know.
+fs_sum = func(_type, _q, _v, _d, _w, _k, _s, _f) {
+    let _x = undefined
+    if ( _type == "weapon" ) { _x = _v * _d * 0.004 }
+    if ( _type == "material" ) { _x = _v * _d * 0.002 }
+    if ( _type == "armor" ) { _x = _v * _d * 0.002 }
+    if ( _type == "food" ) { _x = _v * 0.01 }
+    if ( _type == "med" ) { _x = _v * 0.002 }
+    if ( _type == "ammo" ) { _x = 50 * _q * _w }
+    if ( _x == undefined ) { return undefined }
+    _x = Ceil(_x * _k * _s * _f)
+    if ( _type == "ammo" ) { return _x }
+    return _q * _x
+}
+
+-- The hideout amount for the whole stack. This mod's sum is trusted only if, with the raid's factor, it
+-- gives exactly what the game says here (_field); if not (a game update), the answer is _field.
+fs_full_amount = func(_loot, _type, _field) {
+    let _i = 0
+    while ( _i < ArrayLength(fs_full_fns) ) {
+        if ( StructGet(fs_fn, fs_full_fns[_i]) == undefined ) {
+            fs_log("100% scrap: the game's function " + fs_full_fns[_i] + " was not found; raid amount given")
+            return _field
+        }
+        _i += 1
+    }
+    let _item = StructGet(_loot, "item")
+    let _q = StructGet(_loot, "quantity")
+    let _fv = StructGet(fs_fn, "item_get_value")
+    let _v = _fv(_item)
+    let _fw = StructGet(fs_fn, "item_get_weight")
+    let _w = _fw(_item)
+    let _fd = StructGet(fs_fn, "loot_get_durability")
+    let _d = _fd(_loot)
+    let _k = fs_recycling()
+    let _s = fs_scraplord()
+    let _fl = StructGet(fs_fn, "base_module_get_level")
+    let _lv = _fl(FS_FORGE)
+    let _mine = undefined
+    if ( IsNumber(_q) and IsNumber(_v) and IsNumber(_w) and IsNumber(_d) and IsNumber(_k) and IsNumber(_s) and IsNumber(_lv) ) {
+        let _forge = 0.5
+        if ( _lv >= 4 ) { _forge = 0.75 }
+        _mine = fs_sum(_type, _q, _v, _d / 100, _w, _k, _s, _forge)
+        if ( _mine == _field ) { return fs_sum(_type, _q, _v, _d / 100, _w, _k, _s, 1) }
+    }
+    fs_log("100% scrap: the game says " + String(_field) + " for " + String(_item) + ", this mod's sum " + String(_mine) + "; raid amount given")
+    return _field
+}
+
+-- What the player gets for the whole stack: what the game gives here (scrap_get_quantity), or the
+-- hideout amount with the option on; clamped as the game's caller does. 0 when the game says no number.
 fs_amount = func(_loot, _type) {
     let _f = StructGet(fs_fn, "scrap_get_quantity")
     let _n = _f(_type, _loot)
     if ( IsNumber(_n) == false ) { return 0 }
     if ( FS_PROBE ) { fs_log("probe: amount " + StructGet(_loot, "item") + " (" + _type + " x" + String(StructGet(_loot, "quantity")) + "): " + String(_n)) }
+    if ( fs_opt("full_amount") ) { _n = fs_full_amount(_loot, _type, _n) }
     return Clamp(_n, 1, 999)
 }
 
@@ -967,7 +1060,7 @@ fs_is_all = func(_action) {
     return (_action == FS_ALL) or (_action == FS_ALL_KO) or (_action == FS_ALL_ZH)
 }
 
--- A Scrap row on each scrappable item (outside the hideout, with the Forge at level 3), or none. The rows need the game's data:
+-- A Scrap row on each scrappable item (outside the hideout, when fs_unlocked), or none. The rows need the game's data:
 -- until it can be read they are only wanted, and the mod's clock adds them.
 fs_register = func(_on) {
     if ( _on ) {
@@ -1024,6 +1117,51 @@ fs_register = func(_on) {
         fs_cat_set = {}
         fs_registered = false
     }
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Options
+-- ---------------------------------------------------------------------------------------------
+
+fs_opt_name = func(_key) {
+    if ( _key == "no_forge" ) { return fs_t("No Forge needed", "대장간 없이 사용", "无需锻造台") }
+    return fs_t("100% scrap", "폐기물 100%", "100%废料")
+}
+
+fs_button_state = func() {
+    return fs_lang() + String(fs_opt("no_forge")) + String(fs_opt("full_amount"))
+}
+
+-- The title-screen buttons, each with its option's state (adding one again only changes its label)
+fs_buttons = func() {
+    fs_button_sig = fs_button_state()
+    let _keys = ["no_forge", "full_amount"]
+    let _i = 0
+    while ( _i < ArrayLength(_keys) ) {
+        let _state = fs_t("OFF", "꺼짐", "关")
+        if ( fs_opt(_keys[_i]) ) { _state = fs_t("ON", "켜짐", "开") }
+        MainMenuButtonAdd(_keys[_i], "Field Scrap: " + fs_opt_name(_keys[_i]) + " [" + _state + "]", fs_on_button)
+        _i += 1
+    }
+    return undefined
+}
+
+fs_on_button = func(_key) {
+    let _on = (fs_opt(_key) == false)
+    if ( CoopSettingSet(_key, _on) ) { fs_log("option " + _key + ": " + String(_on)) } else { fs_log("option " + _key + " could not be changed") }
+    fs_buttons()
+    return undefined
+}
+
+-- The game keeps the label it is given here, so the Server Settings panel has the language of this load
+fs_add_option = func(_key) {
+    CoopSettingRegister(_key, {
+        label: "Field Scrap: " + fs_opt_name(_key),
+        values: [false, true],
+        labels: [fs_t("Off", "꺼짐", "关"), fs_t("On", "켜짐", "开")],
+        default: false
+    })
     return undefined
 }
 
@@ -1112,6 +1250,26 @@ EventAssignFunction("language_changed", func(_language) {
         fs_all_row = ""
         fs_add_all_row()
     }
+    fs_buttons()
+    return undefined
+})
+
+-- The mods can load before the game's saved settings: the title screen puts the labels right
+EventAssignFunction("draw_gui", func() {
+    if ( PlayerExists() ) { return undefined }
+    if ( fs_button_sig != fs_button_state() ) { fs_buttons() }
+    return undefined
+})
+
+-- An option changed (also the host's, on a guest that has just joined): in a raid the rows are looked at again
+EventAssignFunction("coop_setting_changed", func(_key, _old, _new) {
+    if ( (_key != FS_ID + ":no_forge") and (_key != FS_ID + ":full_amount") ) { return undefined }
+    fs_buttons()
+    if ( (_key == FS_ID + ":no_forge") and PlayerExists() and (GameIsInHub() == false) ) {
+        fs_register(false)
+        fs_want_rows = true
+        fs_start_timer()
+    }
     return undefined
 })
 
@@ -1137,6 +1295,9 @@ EventAssignFunction("item_action", func(_loot, _action) {
     return undefined
 })
 
+fs_add_option("no_forge")
+fs_add_option("full_amount")
+fs_buttons()
 fs_start_timer()
 -- the rows need the game's data, read inside a callback: the mod's clock adds them
 if ( GameIsInHub() == false ) { fs_want_rows = true }
