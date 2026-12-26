@@ -52,7 +52,10 @@ def assert_ready(g):
     assert all(i["visible"] is False for i in m)
     assert all(1296 <= i["x"] and i["x"] + 48 <= 1776 and 48 <= i["y"] and i["y"] + 48 <= 304 for i in m)
     assert "bs_down" in g.interact and "bs_up" in g.interact
-    assert len(g.solids) == 4 and len(g.lights) == 3
+    assert len(g.solids) == 4 and len(g.lights) == 12
+    # the shooting range's lamps; "general" is too weak to see in the bunker's dark
+    assert all(l["type"] == "wall_lamp_light" for l in g.lights)
+    assert all(1296 < l["x"] < 1776 and 48 < l["y"] < 304 for l in g.lights)
     assert any("basement ready" in line for line in g.logs), g.logs[-5:]
     assert_safe(g)
 
@@ -291,7 +294,7 @@ def t_player_remade_in_same_room():
     for light in g.lights:               # the hideout culls lights far from the player
         light["deactivated"] = True
     g.spawn_player()
-    assert_ready(g)                      # still 8 slots, 4 walls, 3 lights
+    assert_ready(g)                      # still 8 slots, 4 walls, 12 lights
     assert slots(g)[9] == KITCHEN
 
 

@@ -50,7 +50,7 @@ Both are off at first; then the mod keeps to the game's own rules.
 - **100% scrap:** a raid gives the full hideout amount. The mod works it out itself and checks its sum against the
   game's on every scrap; if they ever differ (a game update), you get the game's raid amount and the log says so.
 
-Click them on the title screen, top right (with a gamepad: the Extras page). They are kept on your PC for all
+Click them on the title screen's **Extras** page; a message shows the new state. They are kept on your PC for all
 saves. In co-op the host's choice counts for everyone, and the host can also change them in Server Settings.
 
 If the mod can't find the game's scrap functions or its item list (a game update), it adds no
@@ -65,7 +65,7 @@ Copy `mod/` to `<game>/Mods/Field Scrap/` and enable **Field Scrap** in the game
 The mod logs to `%LOCALAPPDATA%\ZERO_Sievert\mod_logs\field_scrap.log` (with `FS_PROBE` on).
 
 1. With the Forge below level 3: no Scrap row in a raid; the log says `the Forge is below level 3`.
-2. At level 3, the log has `loaded v0.6.0`, `probe: inventory_add_item found: 1` and `Scrap row on N items`.
+2. At level 3, the log has `loaded v0.6.1`, `probe: inventory_add_item found: 1` and `Scrap row on N items`.
 3. Scrap a gun with a scope from a crate: one click, no popup; the scope and rounds are in your bag.
 4. With a part-filled stack of that scrap in the bag, scrap again: the stack grows, on screen too, and the
    counts are still right after closing and opening the inventory.
@@ -73,7 +73,7 @@ The mod logs to `%LOCALAPPDATA%\ZERO_Sievert\mod_logs\field_scrap.log` (with `FS
 6. **Scrap with parts** on a gun with a scope: weapon and material scrap, the rounds, no scope.
 7. In the hideout, Scrap opens the game's own "Scrap item?" popup.
 8. Co-op: as a guest, Scrap on a crate's item is refused; on your own it works.
-9. On the title screen, click both options. In a raid with the Forge below level 3, a gun gives the hideout amount;
+9. On the title screen, open Extras and click both options. In a raid with the Forge below level 3, a gun gives the hideout amount;
    restart the game and the buttons still say ON.
 
 ## Development

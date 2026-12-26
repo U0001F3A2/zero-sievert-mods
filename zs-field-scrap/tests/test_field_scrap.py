@@ -1294,7 +1294,7 @@ class FieldScrapTests(Base):
 
     def test_the_load_line_names_the_version(self):
         g = self.game()
-        self.assertTrue(any(l.endswith("loaded v0.6.0") for l in g.logs), g.logs)
+        self.assertTrue(any(l.endswith("loaded v0.6.1") for l in g.logs), g.logs)
 
 
 def hideout_amount(g, loot, kind):
@@ -1401,6 +1401,7 @@ class OptionTests(Base):
         g.press("full_amount")
         self.assertEqual(g.labels(), ["Field Scrap: No Forge needed [OFF]", "Field Scrap: 100% scrap [ON]"])
         self.assertEqual(g.saved_settings, {self.ON["full"]: True})
+        self.assertEqual(g.messages, ["Field Scrap: 100% scrap [ON]"])     # the page keeps the old text
         g.press("no_forge")
         g.press("full_amount")
         self.assertEqual(g.labels(), ["Field Scrap: No Forge needed [ON]", "Field Scrap: 100% scrap [OFF]"])
@@ -1413,6 +1414,7 @@ class OptionTests(Base):
         self.assertIn("Field Scrap: 100% scrap [OFF]", g.labels())
         g.press("full_amount")                         # refused: the game isn't ready
         self.assertEqual(g.saved_settings, {self.ON["full"]: True})
+        self.assertIn("can't be changed now", g.messages[-1])
         g.settings_ready = True
         g.fire("draw_gui")
         self.assertIn("Field Scrap: 100% scrap [ON]", g.labels())

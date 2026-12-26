@@ -158,6 +158,7 @@ class Game:
         self.settings_ready = settings_ready   # False: the game has not read its settings yet
         self.host_settings = {}      # what the host has, for a guest
         self.buttons = {}            # id: (label, press)
+        self.messages = []           # ShowMessage
         # the mod's runtime
         self.logs = []
         self.notices = []
@@ -875,6 +876,7 @@ class Game:
             "CoopGetSetting": lambda env, k: g.setting(own(k)),
             "CoopSettingSet": setting_set,
             "MainMenuButtonAdd": button_add,
+            "ShowMessage": lambda env, t: g.messages.append(str(t)),
             "EventAssignFunction": event_assign,
             "TimerCreate": timer_create,
             "TimerExists": timer_exists,

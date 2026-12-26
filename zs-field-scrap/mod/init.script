@@ -28,7 +28,9 @@
 --   no_forge      the rows are there in a raid whatever the Forge's level
 --   full_amount   a raid gives the hideout amount (100%)
 -- They are the game's co-op server settings (CoopSettingRegister): kept on this PC for every save, and in
--- co-op the host's count for the squad. A title-screen button changes each one, for solo players too.
+-- co-op the host's count for the squad. A button on the title screen's Extras page changes each one, for solo
+-- players too. (The game means to show such buttons in the title screen's corner as well, but 1.5.2 hides
+-- them there: it takes its own menu for a popup.)
 --
 -- The game's scrap functions are reached through its undocumented GML interface
 -- (__katspeak_get_gml_interface), as Quality of Life and Basement Slots do. If any of them is
@@ -38,7 +40,7 @@
 
 FS_NAME = "Field Scrap"          -- must match meta.ini name (the game's mod registry key)
 FS_ID = "field_scrap"            -- must match meta.ini id (ModLog writes mod_logs/<id>.log)
-FS_VERSION = "v0.6.0"            -- as meta.ini says
+FS_VERSION = "v0.6.1"            -- as meta.ini says
 FS_ACTION = "Scrap"              -- the game's own row name: the two rows show as one
 FS_ALL = "Scrap with parts"      -- the second row on guns: the parts are scrapped too
 FS_ALL_KO = "부착물까지 스크랩"  -- the same row in Korean (the game's Scrap row there: 스크랩)
@@ -1133,15 +1135,19 @@ fs_button_state = func() {
     return fs_lang() + String(fs_opt("no_forge")) + String(fs_opt("full_amount"))
 }
 
+fs_opt_label = func(_key) {
+    let _state = fs_t("OFF", "꺼짐", "关")
+    if ( fs_opt(_key) ) { _state = fs_t("ON", "켜짐", "开") }
+    return "Field Scrap: " + fs_opt_name(_key) + " [" + _state + "]"
+}
+
 -- The title-screen buttons, each with its option's state (adding one again only changes its label)
 fs_buttons = func() {
     fs_button_sig = fs_button_state()
     let _keys = ["no_forge", "full_amount"]
     let _i = 0
     while ( _i < ArrayLength(_keys) ) {
-        let _state = fs_t("OFF", "꺼짐", "关")
-        if ( fs_opt(_keys[_i]) ) { _state = fs_t("ON", "켜짐", "开") }
-        MainMenuButtonAdd(_keys[_i], "Field Scrap: " + fs_opt_name(_keys[_i]) + " [" + _state + "]", fs_on_button)
+        MainMenuButtonAdd(_keys[_i], fs_opt_label(_keys[_i]), fs_on_button)
         _i += 1
     }
     return undefined
@@ -1149,8 +1155,18 @@ fs_buttons = func() {
 
 fs_on_button = func(_key) {
     let _on = (fs_opt(_key) == false)
-    if ( CoopSettingSet(_key, _on) ) { fs_log("option " + _key + ": " + String(_on)) } else { fs_log("option " + _key + " could not be changed") }
+    let _set = CoopSettingSet(_key, _on)
     fs_buttons()
+    -- the Extras page keeps a button's old text until it is opened again: say the new state
+    if ( _set ) {
+        fs_log("option " + _key + ": " + String(_on))
+        ShowMessage(fs_opt_label(_key))
+    } else {
+        fs_log("option " + _key + " could not be changed")
+        ShowMessage("Field Scrap: " + fs_t("this option can't be changed now. In co-op only the host can.",
+            "지금은 이 옵션을 바꿀 수 없습니다. 협동에서는 호스트만 바꿀 수 있습니다.",
+            "现在无法更改此选项。合作中只有主机可以更改。"))
+    }
     return undefined
 }
 

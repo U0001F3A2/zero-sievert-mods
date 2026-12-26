@@ -572,7 +572,7 @@ class Game:
             return True
 
         def light_add(env, x, y, t="general"):
-            inst = {"object": "light", "x": x, "y": y}
+            inst = {"object": "light", "x": x, "y": y, "type": t}
             g.instances.append(inst)
             g.lights.append(inst)
             return inst
