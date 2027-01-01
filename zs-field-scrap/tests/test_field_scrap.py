@@ -608,6 +608,270 @@ class FieldScrapTests(Base):
         self.assertTrue(all(l["quantity"] <= 60 for l in g.bag if l["item"] == "ammo_545x39"))
         self.ok(g)
 
+    # -- rounds stay in the open container ----------------------------------------------------------
+    def boxed(self, box, ammo_q=30, act="Scrap", before=None, **kw):
+        g = self.raid(**kw)
+        ak = gun("ak74", ammo_q=ammo_q, mods={"scope": "mod_scope_pso"}, placement="other inventory")
+        box.append(ak)
+        if before:
+            before(g, ak)
+        g.open_inventory(container=box)
+        self.assertTrue(g.pick(ak, act))
+        self.ok(g)
+        return g
+
+    def stacks(self, box):
+        return [l["quantity"] for l in box if l["item"] == "ammo_545x39"]
+
+    def test_rounds_stay_in_the_container(self):
+        for act, scopes in (("Scrap", 1), (ALL, 0)):
+            box = []
+            g = self.boxed(box, act=act)
+            self.assertEqual((self.stacks(box), g.count("ammo_545x39"), g.count("mod_scope_pso")), ([30], 0, scopes))
+            self.assertTrue(g.notices[-1].endswith(" 30 rounds left there."), g.notices)
+            g.close_inventory()
+            g.step(3)
+            self.assertEqual(g.count("ammo_545x39"), 0)
+
+    def test_rounds_stack_in_the_container(self):
+        box = [dict(loot_of("ammo_545x39", quantity=50), x=0.0, y=0.0), dict(loot_of("ammo_545x39", quantity=5), x=16.0, y=0.0, seen=False),
+               dict(loot_of("ammo_545x39", quantity=5), x=32.0, y=0.0, mod_data={"k": 1})]
+        g = self.boxed(box, ammo_q=100, before=lambda g, ak: ak.update(x=0.0, y=16.0))
+        self.assertEqual(self.stacks(box), [60, 5, 5, 60, 30])
+        self.assertEqual([(l["x"], l["y"]) for l in box[3:]], [(48, 0), (64, 0)])
+
+    def test_a_gun_from_the_bag_too(self):
+        g = self.raid()
+        ak = gun("ak74", ammo_q=30)
+        g.bag.append(ak)
+        box = []
+        g.open_inventory(container=box)
+        self.scrap(g, ak)
+        self.assertEqual((self.stacks(box), g.count("ammo_545x39")), ([30], 0))
+
+    def test_no_room_there_the_rounds_come_along(self):
+        box = [dict(loot_of("vodka"), x=float(16 * (i % 8)), y=float(16 * (i // 8))) for i in range(88)]
+        g = self.boxed(box, before=lambda g, ak: ak.update(x=0.0, y=0.0))
+        self.assertEqual((self.stacks(box), g.count("ammo_545x39")), ([], 30))
+        self.assertIn("30 rounds back", g.notices[-1])
+
+    def test_rounds_to_the_bag_without_a_container(self):
+        for kw, setup in (({"missing_fns": ("class_ui_item",)}, None), ({"missing_fns": ("uiGetData",)}, None),
+                          ({}, lambda g, ak: setattr(g, "window", 1.0))):
+            box = []
+            g = self.boxed(box, before=setup, **kw)
+            self.assertEqual((self.stacks(box), g.count("ammo_545x39")), ([], 30))
+
+    def test_the_bags_own_screen_is_no_container(self):
+        g = self.raid()
+        ak = gun("ak74", ammo_q=30)
+        g.bag.append(ak)
+        g.open_inventory()
+        self.scrap(g, ak)
+        self.assertEqual((g.ground, g.count("ammo_545x39")), ([], 30))
+        self.assertIn("30 rounds back", g.notices[-1])
+        self.ok(g)
+
+    def test_a_pets_pack_gets_none(self):
+        box = []
+        g = self.boxed(box, before=lambda g, ak: setattr(g, "pet", True))
+        self.assertEqual((self.stacks(box), g.count("ammo_545x39")), ([], 30))
+
+    def test_what_waits_is_kept_when_the_screen_fails(self):
+        g = self.raid()
+        ak = gun("ak74", ammo_q=30, mods={"scope": "mod_scope_pso"}, placement="other inventory")
+        g.bag_cells = 2
+
+        def fail(*a):
+            raise fsmock.GmlError("the screen")
+        g.G["ui_convert_loot_to_element"] = fsmock.GmlMethod(fail, "ui_convert_loot_to_element")
+        g.open_inventory(container=[ak])
+        g.pick(ak)
+        self.assertEqual([(e["item"], e["quantity"]) for e in g.files["owed"]], [("mod_scope_pso", 1)])
+
+    def test_coop_does_not_take_them_for_a_hand_over(self):
+        snap = {"items": []}
+        g = self.boxed([], before=lambda g, ak: g.G.__setitem__("coop", {"open_snap": snap}))
+        self.assertEqual(snap["items"], [{"item": "ammo_545x39", "quantity": 30}])
+
+    # -- scrap all ------------------------------------------------------------------------------------
+    def found(self):
+        rows = [gun("ak74", ammo_q=30, mods={"scope": "mod_scope_pso"}, x=0, y=0, placement="other inventory"),
+                loot_of("canned_meat", quantity=4), loot_of("vest_6b2"), loot_of("vodka"), loot_of("ammo_545x39", quantity=10)]
+        for i, l in enumerate(rows[1:]):
+            l.update(x=float(16 * (2 * i)), y=80.0, placement="other inventory", rotation=0.0)
+        return rows
+
+    def frames(self, g, n=1):
+        for _ in range(n):
+            g.fire("draw_gui")
+
+    def click(self, g, wait=35):
+        self.assertTrue(g.key_on, g.logs[-5:])
+        self.frames(g, wait)                               # longer than a double click
+        g.ui["fs_all_click"] = True
+        self.frames(g)
+
+    def all_raid(self, box, **kw):
+        g = self.raid(**kw)
+        g.step(1)
+        g.bag_cells = 200
+        g.open_inventory(container=box)
+        self.frames(g, 2)
+        return g
+
+    def test_scrap_all(self):
+        box = self.found()
+        g = self.all_raid(box)
+        want = {}
+        for l in box:
+            kind = ITEMS[l["item"]][1]
+            if kind != "none":
+                l2 = dict(l, quantity=40.0) if l["item"] == "ammo_545x39" else l       # with the gun's rounds
+                sid = fsmock.SCRAP_ITEM[kind]
+                want[sid] = want.get(sid, 0) + field_amount(g, l2, kind)
+        want["scrap_material"] = want.get("scrap_material", 0) + part_amount(g, "mod_scope_pso")
+        self.assertEqual(g.ui["fs_all_label"], "Scrap all")
+        self.click(g)
+        self.assertEqual(len(box), 5)                      # asked first
+        self.frames(g)
+        self.assertEqual(g.ui["fs_all_label"], "Scrap 4?")
+        self.click(g)
+        self.frames(g, 20)
+        self.assertEqual([l["item"] for l in box], ["vodka"])
+        self.assertEqual({s: g.count(s) for s in want}, want)
+        self.assertEqual((g.count("ammo_545x39"), len(g.notices), g.keys_built), (0, 1, 1))
+        self.assertTrue(g.notices[0].startswith("Scrapped 4 items: +"), g.notices)
+        self.assertFalse(g.ui["fs_all_ready"])
+        self.ok(g)
+
+    def test_scrap_all_needs_the_second_click_in_time(self):
+        box = self.found()
+        g = self.all_raid(box)
+        self.click(g)
+        self.frames(g, 300)
+        self.click(g)
+        self.frames(g, 20)
+        self.assertEqual((len(box), g.notices), (5, []))
+
+    def test_scrap_all_leaves_what_is_marked(self):
+        box = self.found() + [dict(loot_of("bandage"), x=0.0, y=160.0, seen=False, placement="other inventory"),
+                              dict(loot_of("bolts"), x=16.0, y=160.0, fs_scrap_protected=True, placement="other inventory")]
+        g = self.raid()
+        g.tracked, g.quest = {"canned_meat"}, {"vest_6b2"}
+        g.G["zs_qol_favorites"] = {"flags": {"ak74": True}}
+        g.step(1)
+        g.open_inventory(container=box)
+        self.frames(g, 2)
+        self.click(g)
+        self.click(g)
+        self.frames(g, 20)
+        self.assertEqual([l["item"] for l in box], ["ak74", "canned_meat", "vest_6b2", "vodka", "bandage", "bolts"])
+        self.ok(g)
+
+    def test_scrap_all_in_a_full_bag(self):
+        box = self.found()
+        g = self.all_raid(box)
+        g.bag_cells = 2
+        self.click(g)
+        self.click(g)
+        self.frames(g, 30)
+        self.assertEqual(len(g.notices), 1)
+        self.assertIn("No room in your bag for the rest.", g.notices[0])
+        self.assertGreater(len(box), 1)
+        self.assertEqual(g.floor, [])
+        n = len(box)
+        g.bag_cells = 200                                  # room was made: again
+        self.frames(g, 12)
+        self.click(g)
+        self.click(g)
+        self.frames(g, 30)
+        self.assertEqual([l["item"] for l in box], ["vodka"])
+
+    def test_scrap_all_stops_when_the_container_closes_or_on_a_click(self):
+        for how in ("close", "click", "drag"):
+            box = self.found()
+            g = self.all_raid(box)
+            self.click(g)
+            self.click(g)
+            self.frames(g, 1)
+            n = len(box)
+            if how == "close":
+                g.close_inventory()
+            elif how == "click":
+                self.click(g, 0)
+            else:
+                g.drag_on = {"loot": 1}
+            self.frames(g, 20)
+            self.assertEqual(len(box), n, how)
+
+    def test_scrap_all_is_not_a_double_click(self):
+        box = self.found()
+        g = self.all_raid(box)
+        self.click(g)
+        self.click(g, 5)
+        self.frames(g, 20)
+        self.assertEqual((len(box), g.ui["fs_all_label"]), (5, "Scrap 4?"))
+
+    def test_scrap_all_gives_marked_attachments_back(self):
+        for how in ("tracked", "quest", "favorite"):
+            box = self.found()[:1]
+            g = self.all_raid(box)
+            if how == "favorite":
+                g.G["zs_qol_favorites"] = {"flags": {"mod_scope_pso": True}}
+            else:
+                setattr(g, how, {"mod_scope_pso"})
+            self.click(g)
+            self.click(g)
+            self.frames(g, 20)
+            self.assertEqual((box, g.count("mod_scope_pso")), ([], 1), how)
+            self.ok(g)
+
+    def test_what_is_revealed_after_the_question_stays(self):
+        for when in ("asking", "running"):
+            late = dict(loot_of("bandage"), x=0.0, y=160.0, seen=False, placement="other inventory")
+            box = self.found() + [late]
+            g = self.all_raid(box)
+            self.click(g)
+            if when == "asking":
+                late["seen"] = True
+            self.click(g)
+            self.frames(g, 1)
+            late["seen"] = True
+            self.frames(g, 20)
+            self.assertEqual([l["item"] for l in box], ["vodka", "bandage"], when)
+            self.frames(g, 20)
+            self.assertEqual(g.ui["fs_all_label"], "Scrap all")
+            self.assertTrue(g.ui["fs_all_ready"])          # the next question has it
+
+    def test_scrap_all_button_is_only_where_it_works(self):
+        for how in ("bag", "pet", "window", "guest", "forge", "hub", "missing"):
+            g = self.raid(**({"missing_fns": ("uiFileExecute",)} if how == "missing" else {}))
+            g.pet, g.coop_active, g.coop_host = how == "pet", how == "guest", how != "guest"
+            g.window = {} if how == "window" else None
+            if how == "forge":
+                g.base_level[8] = 2
+            if how == "hub":
+                g.room = "r_hub"
+            g.step(1)
+            g.open_inventory(container=None if how == "bag" else self.found())
+            self.frames(g, 5)
+            self.assertEqual(g.keys_built, 0, how)
+            self.ok(g)
+
+    def test_scrap_all_button_that_fails_is_cleaned_up(self):
+        g = self.raid()
+        g.step(1)
+        g.broken = True
+        g.open_inventory(container=self.found())
+        try:
+            self.frames(g, 1)
+        except Exception:
+            pass
+        self.frames(g, 3)
+        self.assertEqual((g.context, g.roots), (["base"], ["base"]))
+        self.assertEqual(sum("no Scrap all button" in l for l in g.logs), 1)
+
     # -- room in the bag --------------------------------------------------------------------------
     def test_no_room_for_the_scrap_refuses_before_taking(self):
         g = self.raid()
@@ -683,6 +947,7 @@ class FieldScrapTests(Base):
     def test_returned_rounds_top_up_and_a_part_with_data_doesnt(self):
         g = self.raid()
         g.bag.append(self.scrap_stack("ammo_545x39", 40))
+        g.window = 1.0
         ak = gun("ak74", ammo_q=15, placement="other inventory")
         g.open_inventory(container=[ak])
         self.scrap(g, ak)
@@ -803,6 +1068,7 @@ class FieldScrapTests(Base):
         ak = gun("ak74", ammo_q=ammo_q, mods=mods, placement="other inventory")
         box = [ak]
         g.bag_cells = 2
+        g.window = 1.0                # a window the rounds can't stay in: they wait
         g.open_inventory(container=box)
         self.scrap(g, ak)
         self.assertEqual(box, [])
@@ -1294,7 +1560,7 @@ class FieldScrapTests(Base):
 
     def test_the_load_line_names_the_version(self):
         g = self.game()
-        self.assertTrue(any(l.endswith("loaded v0.6.2") for l in g.logs), g.logs)
+        self.assertTrue(any(l.endswith("loaded v0.7.0") for l in g.logs), g.logs)
 
 
 def hideout_amount(g, loot, kind):
@@ -1643,6 +1909,7 @@ class LanguageTests(Base):
 
         g = self.lang_raid(lang)
         g.bag_cells = 2
+        g.window = 1.0
         self.scrap(g, self.crate(g, gun("ak74", ammo_q=100)))
         last(g, "later")
         g.close_inventory()
