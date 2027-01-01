@@ -14,7 +14,7 @@ tab as you would from the bag. What you buy while a tab is shown goes into that 
 - It switches itself off if Sell from Stash is enabled. That mod (1.0.1) rebuilds items and cuts
   filled containers to one stack.
 - Its text follows the game's language: Korean (also with the Vanilla Korean Translation Revision
-  mod), Simplified Chinese, and English for the rest.
+  mod), Simplified and Traditional Chinese, and English for the rest.
 
 ## How it works
 
@@ -29,6 +29,10 @@ the game ends at that moment, the next load puts the bag and the tab right.
 The tests run the mod's script against a model of the game. They do not run the game.
 
 ## Changelog
+
+**0.1.3**
+
+- Added Traditional Chinese text.
 
 **0.1.2**
 

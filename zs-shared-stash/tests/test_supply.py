@@ -52,7 +52,8 @@ class SupplyTests(Base):
         self.assertTrue(all(e["hc"] == "" for e in a.ledger_entries()))
         self.assertEqual(a.units("bolts"), 60)
 
-    def test_shortfall_counts_what_the_player_already_has(self):
+    def test_the_button_counts_what_the_bag_already_has(self):
+        # not the 2 in the personal stash (v1.3.5)
         s, host, (g,) = self.coop()
         self.deposit(host, host.give("bolts", 40))
         s.settle()
@@ -63,8 +64,8 @@ class SupplyTests(Base):
         self.open_shared(g)
         g.click(*TAKE_TRACKED)
         s.settle()
-        self.assertEqual(bag_units(g, "bolts"), 3 + 7)
-        self.assertEqual(shared_units(host, "bolts"), 33)
+        self.assertEqual(bag_units(g, "bolts"), 3 + 9)
+        self.assertEqual(shared_units(host, "bolts"), 31)
         self.assertEqual(squad_units([host, g], "bolts"), 45)
 
     def test_rest_of_a_partly_taken_stack_stays_free_for_others(self):

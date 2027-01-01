@@ -1,4 +1,4 @@
-"""Korean and Simplified Chinese text: chosen when shown, on the machine that shows it.
+"""Korean, Simplified and Traditional Chinese text: chosen when shown, on the machine that shows it.
 
 Run:  python -B -m unittest discover -s tests -v      (SS_MOD_DIR=... for another build)
 """
@@ -17,29 +17,77 @@ KEY = "shared_stash_coop_key"
 HANGUL = re.compile("[\uac00-\ud7a3]")
 HAN = re.compile("[\u4e00-\u9fff]")
 # the game language -> what the mod speaks in it
-SPEAKS = {"korean": "ko", "corean": "ko", "chinese_simplified": "zh", "english": "en", "german": "en"}
+SPEAKS = {"korean": "ko", "corean": "ko", "chinese_simplified": "zh", "chinese_traditional": "zht",
+          "english": "en", "german": "en"}
 FOREIGN = [l for l in SPEAKS if SPEAKS[l] != "en"]
 T = {
-    "action": {"en": "shared_stash_coop.put", "ko": "공유 보관함에 넣기", "zh": "放入共享库存"},
-    "tab": {"en": "Shared", "ko": "공유", "zh": "共享"},
-    "tracked": {"en": "Take tracked", "ko": "추적 물품 꺼내기", "zh": "取出追踪物品"},
-    "tooltip": {"en": "In shared stash: 3", "ko": "공유 보관함: 3", "zh": "共享库存：3"},
-    "key": {"en": "Old shared stash key", "ko": "예전 공유 보관함 열쇠", "zh": "旧的共享库存钥匙"},
-    "of": {"en": "Shared stash of Host", "ko": "Host의 공유 보관함", "zh": "Host的共享库存"},
-    "offline": {"en": "Offline", "ko": "오프라인", "zh": "离线"},
+    "action": {"en": "shared_stash_coop.put", "ko": "공유 보관함에 넣기", "zh": "放入共享库存", "zht": "放入共享儲藏"},
+    "tab": {"en": "Shared", "ko": "공유", "zh": "共享", "zht": "共享"},
+    "tracked": {"en": "Take tracked", "ko": "추적 물품 꺼내기", "zh": "取出追踪物品", "zht": "取出追蹤物品"},
+    "tooltip": {"en": "In shared stash: 3", "ko": "공유 보관함: 3", "zh": "共享库存：3", "zht": "共享儲藏：3"},
+    "key": {"en": "Old shared stash key", "ko": "예전 공유 보관함 열쇠", "zh": "旧的共享库存钥匙", "zht": "舊的共享儲藏鑰匙"},
+    "of": {"en": "Shared stash of Host", "ko": "Host의 공유 보관함", "zh": "Host的共享库存", "zht": "Host的共享儲藏"},
+    "offline": {"en": "Offline", "ko": "오프라인", "zh": "离线", "zht": "離線"},
     "quest": {"en": "Quest items can't go in the shared stash.", "ko": "임무 물품은 공유 보관함에 넣을 수 없습니다.",
-              "zh": "任务物品无法放入共享库存。"},
+              "zh": "任务物品无法放入共享库存。",
+             "zht": "任務物品無法放入共享儲藏。"},
     "wait": {"en": "Waiting for the host's shared stash...", "ko": "호스트의 공유 보관함을 기다리는 중...",
-             "zh": "正在等待主机的共享库存……"},
+             "zh": "正在等待主机的共享库存……",
+             "zht": "正在等待主機的共享儲藏……"},
     "page": {"en": "The shared stash opens over an empty stash page: open page 2, then Shared.",
              "ko": "공유 보관함은 빈 보관함 페이지에서만 열립니다. 2페이지를 연 다음 공유 탭을 누르세요.",
-             "zh": "共享库存只能在空的库存页上打开：请打开第2页，再点击“共享”。"},
+             "zh": "共享库存只能在空的库存页上打开：请打开第2页，再点击“共享”。",
+             "zht": "共享儲藏只能在空的儲藏頁面上開啟：請開啟第 2 頁，再點擊「共享」。"},
     "supply": {"en": "Shared stash: taking 7 Name of bolts for what you track.",
                "ko": "공유 보관함에서 추적 중인 목표에 필요한 물품을 꺼냅니다: Name of bolts 7개",
-               "zh": "共享库存：正在为追踪目标取出7个Name of bolts。"},
+               "zh": "共享库存：正在为追踪目标取出7个Name of bolts。",
+             "zht": "共享儲藏：正在為追蹤目標取出 7 個Name of bolts。"},
     "drop": {"en": "The shared stash is full: the item goes back to your bag.",
-             "ko": "공유 보관함이 가득 찼습니다. 물품을 가방으로 돌려보냅니다.", "zh": "共享库存已满，物品将退回背包。"},
+             "ko": "공유 보관함이 가득 찼습니다. 물품을 가방으로 돌려보냅니다.", "zh": "共享库存已满，物品将退回背包。",
+             "zht": "共享儲藏已滿，物品將退回背包。"},
 }
+
+
+def source():
+    """init.script without its comments."""
+    with open(os.path.join(zsmock.MOD_DIR, "init.script"), encoding="utf-8", newline="") as f:
+        raw = f.read()
+    return raw, "\n".join(re.sub(r'^((?:[^"\-]|"[^"]*"|-(?!-))*)--.*$', r"\1", l) for l in raw.replace("\r\n", "\n").split("\n"))
+
+
+def calls(src, name):
+    """(position, end, [argument, ...]) of each call of `name`."""
+    for m in re.finditer(r"(?<!\w)" + name + r"\(", src):
+        i, depth, quoted, args, start = m.end(), 0, False, [], m.end()
+        while True:
+            c = src[i]
+            if c == '"':
+                quoted = not quoted
+            elif not quoted and c in "([{":
+                depth += 1
+            elif not quoted and c in ")]}" and depth:
+                depth -= 1
+            elif not quoted and (c == ")" or (c == "," and depth == 0)):
+                args.append(src[start:i].strip())
+                start = i + 1
+                if c == ")":
+                    break
+            i += 1
+        yield m.start(), i, args
+
+
+def only_in():
+    """{"zh": Han characters that only the Simplified texts use, "zht": ... only the Traditional}"""
+    src = source()[1]
+    used = {"zh": set(HAN.findall(T["action"]["zh"])), "zht": set(HAN.findall(T["action"]["zht"]))}
+    for name in ("SsT", "SsSay"):
+        for _, _, args in calls(src, name):
+            for sp, i in (("zh", 2), ("zht", 3)):
+                used[sp].update(HAN.findall(args[i]) if len(args) > i else [])
+    return {"zh": used["zh"] - used["zht"], "zht": used["zht"] - used["zh"]}
+
+
+ONLY_IN = only_in()
 
 
 def own(text):
@@ -50,11 +98,15 @@ def own(text):
 class LangBase(Base):
     def assertSpeaks(self, text, sp):
         t = own(text)
+        self.assertNotIn("undefined", text)
         if sp == "en":
             self.assertTrue(t.isascii(), text)
             return
         self.assertIsNone(re.search("[A-Za-z]", t), "English in %r" % text)
         self.assertIsNone((HAN if sp == "ko" else HANGUL).search(t), text)
+        if sp in ("zh", "zht"):
+            other = "zht" if sp == "zh" else "zh"
+            self.assertEqual(ONLY_IN[other] & set(t), set(), "the other Chinese in %r" % text)
         if re.sub(r"[\d.?%\s]", "", t):
             self.assertRegex(t, HANGUL if sp == "ko" else HAN)
 
@@ -177,9 +229,9 @@ class LangTests(LangBase):
                     self.assertSpeaks(t, sp)
 
     def test_status_line(self):
-        want = {"ret": {"en": "Bag full: 1", "ko": "가방 가득: 1", "zh": "背包已满：1"},
-                "send": {"en": "Syncing 1", "ko": "동기화 중: 1", "zh": "同步中：1"},
-                "other": {"en": "1 waiting", "ko": "대기 중: 1", "zh": "等待中：1"}}
+        want = {"ret": {"en": "Bag full: 1", "ko": "가방 가득: 1", "zh": "背包已满：1", "zht": "背包已滿：1"},
+                "send": {"en": "Syncing 1", "ko": "동기화 중: 1", "zh": "同步中：1", "zht": "同步中：1"},
+                "other": {"en": "1 waiting", "ko": "대기 중: 1", "zh": "等待中：1", "zht": "等待中：1"}}
         for lang, sp in SPEAKS.items():
             s, a = self.solo(lang=lang)
             lid = a.g("ss_meta")["lid"]
@@ -296,57 +348,41 @@ class SourceTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        with open(os.path.join(zsmock.MOD_DIR, "init.script"), encoding="utf-8", newline="") as f:
-            raw = f.read()
-        cls.raw = raw
-        cls.src = "\n".join(re.sub(r'^((?:[^"\-]|"[^"]*"|-(?!-))*)--.*$', r"\1", l) for l in raw.replace("\r\n", "\n").split("\n"))
-
-    def calls(self, name):
-        """(position, end, [argument, ...]) of each call of `name`."""
-        for m in re.finditer(r"(?<!\w)" + name + r"\(", self.src):
-            i, depth, quoted, args, start = m.end(), 0, False, [], m.end()
-            while True:
-                c = self.src[i]
-                if c == '"':
-                    quoted = not quoted
-                elif not quoted and c in "([{":
-                    depth += 1
-                elif not quoted and c in ")]}" and depth:
-                    depth -= 1
-                elif not quoted and (c == ")" or (c == "," and depth == 0)):
-                    args.append(self.src[start:i].strip())
-                    start = i + 1
-                    if c == ")":
-                        break
-                i += 1
-            yield m.start(), i, args
+        cls.raw, cls.src = source()
 
     def test_every_text_has_every_language(self):
         n = 0
         for name in ("SsT", "SsSay"):
-            for pos, _, args in self.calls(name):
+            for pos, _, args in calls(self.src, name):
+                self.assertEqual(len(args), 4, args)
                 if args[0] in ("_en", "SS_ACTION"):
+                    self.assertEqual(len(set(args)), 4, args)  # passes all four on
                     continue
                 n += 1
                 with self.subTest(args=args):
-                    self.assertEqual(len(args), 3)
                     lit = ["".join(re.findall('"([^"]*)"', a)) for a in args]
                     self.assertTrue(lit[0].isascii())
                     self.assertRegex(lit[1], HANGUL)
                     self.assertNotRegex(lit[1], HAN)
-                    self.assertRegex(lit[2], HAN)
-                    self.assertNotRegex(lit[2], HANGUL)
+                    for zh in lit[2:]:
+                        self.assertRegex(zh, HAN)
+                        self.assertNotRegex(zh, HANGUL)
+                        # full-width punctuation in Chinese
+                        self.assertNotRegex(zh, r"[,;:!?()]")
+                    # each Chinese is in its own script: GB 2312 has no Traditional-only
+                    # characters, Big5 no Simplified-only ones
+                    lit[2].encode("gb2312")
+                    lit[3].encode("big5")
                     # the same values are put in
-                    val = [sorted(re.sub(r"_(ko|zh)\b", "", v) for v in re.findall(r"(?<![\w\"])(?:_|Ss)\w+", re.sub('"[^"]*"', '""', a))) for a in args]
+                    val = [sorted(re.sub(r"_(ko|zht?)\b", "", v) for v in re.findall(r"(?<![\w\"])(?:_|Ss)\w+", re.sub('"[^"]*"', '""', a))) for a in args]
                     if args[0] != "_t":
                         self.assertEqual(val[0], val[1])
                         self.assertEqual(val[0], val[2])
-                    # full-width punctuation in Chinese
-                    self.assertNotRegex(lit[2], r"[,;:!?()]")
+                        self.assertEqual(val[0], val[3])
         self.assertGreater(n, 50)
 
     def test_no_text_is_left_in_english_only(self):
-        spans = [(p, e) for name in ("SsT", "SsSay", "SsLog", "ModLog") for p, e, _ in self.calls(name)]
+        spans = [(p, e) for name in ("SsT", "SsSay", "SsLog", "ModLog") for p, e, _ in calls(self.src, name)]
         left = []
         for m in re.finditer('"([^"\n]*)"', self.src):
             t = m.group(1)

@@ -137,22 +137,29 @@ EN = {"ui.ux_base_now": "Now: [LEVEL]", "ui.ux_base_next_level": "Next level: [L
       "ui.base_max_level": "This module is at its highest level.", "ui.base_track": "Track",
       "item.needed_x_item_to_craft": "Needed [AMOUNT_REQUIRED] to craft: [ITEM_NAME]",
       "quest.item.needed_x_for_quest": "Needed [AMOUNT_REQUIRED] for quest: [QUEST_NAME]"}   # english.csv 2457-2458
-# the same rows in korean.csv (corean.csv has the same text for these) and chinese_simplified.csv
+# the same rows in korean.csv (corean.csv has the same text for these) and the two Chinese ones
 KO = {"ui.ux_base_now": "현재: [LEVEL]", "ui.ux_base_next_level": "다음 레벨: [LEVEL]",
       "ui.ux_base_short": "부족: [ITEMS]", "ui.ux_base_level_short": "Lv [LEVEL]", "ui.base_upgrade": "강화",
       "ui.base_max_level": "이 모듈은 최대 레벨입니다.", "ui.base_track": "추적"}
 ZH = {"ui.ux_base_now": "当前：[LEVEL]", "ui.ux_base_next_level": "下一级：[LEVEL]",
       "ui.ux_base_short": "缺少：[ITEMS]", "ui.ux_base_level_short": "[LEVEL]级", "ui.base_upgrade": "升级",
       "ui.base_max_level": "该模块已达到最高等级。", "ui.base_track": "追踪"}
-GAME_TEXT = {"korean": KO, "corean": KO, "chinese_simplified": ZH}   # any other language: EN here
+ZHT = {"ui.ux_base_now": "目前：[LEVEL]", "ui.ux_base_next_level": "下一級：[LEVEL]",
+       "ui.ux_base_short": "缺少：[ITEMS]", "ui.ux_base_level_short": "Lv [LEVEL]", "ui.base_upgrade": "升級",
+       "ui.base_max_level": "此模組已達最高等級。", "ui.base_track": "追蹤"}
+GAME_TEXT = {"korean": KO, "corean": KO, "chinese_simplified": ZH, "chinese_traditional": ZHT}   # any other language: EN here
 DISPLAY_KO = ["", "의무실", "보관함", "침실", "주방", "재활용 센터", "체육관", "사거리", "대장간", "청소부", "정원",
               "탄약 생산자", "작업장"]
 DISPLAY_ZH = ["", "医务室", "仓库", "休息室", "厨房", "回收站", "健身房", "试枪区", "锻造台", "拾荒者", "园圃", "制弹机",
               "工坊"]
-GAME_MODULES = {"korean": DISPLAY_KO, "corean": DISPLAY_KO, "chinese_simplified": DISPLAY_ZH}
+DISPLAY_ZHT = ["", "醫務室", "儲藏室", "臥室", "廚房", "回收中心", "健身房", "射擊場", "鍛造爐", "拾荒者", "花園",
+               "彈藥生產器", "工作坊"]
+GAME_MODULES = {"korean": DISPLAY_KO, "corean": DISPLAY_KO, "chinese_simplified": DISPLAY_ZH,
+                "chinese_traditional": DISPLAY_ZHT}
 ITEM_KO = dict(zip(MATERIALS, ["고철", "전선", "덕트 테이프", "나사", "가스관", "전자 부품"]))
 ITEM_ZH = dict(zip(MATERIALS, ["废金属", "电线", "胶带", "螺丝", "煤气管", "电子零件"]))
-GAME_ITEMS = {"korean": ITEM_KO, "corean": ITEM_KO, "chinese_simplified": ITEM_ZH}
+ITEM_ZHT = dict(zip(MATERIALS, ["廢金屬", "電線", "膠帶", "螺絲", "瓦斯管", "電子零件"]))
+GAME_ITEMS = {"korean": ITEM_KO, "corean": ITEM_KO, "chinese_simplified": ITEM_ZH, "chinese_traditional": ITEM_ZHT}
 TRACK_CRAFT = "tracking type craft"
 TRACK_QUEST = "tracking type quest"
 

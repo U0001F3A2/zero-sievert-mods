@@ -219,12 +219,12 @@ class ReviewTests(Base):
         self.assertEqual(a.bag, [])
         e = a.ledger_entries()[0]
         self.assertEqual((e["x"], e["y"]), (5, 5))
-        # released outside the panel: nothing happens
+        # released outside the panel and off the bag (on a gear slot): it stays
         a.mouse = [float(cell(5, 5)[0]), float(cell(5, 5)[1]), False]
         a.frame()
         a.mouse[2] = True
         a.frame()
-        a.mouse = [300.0, 300.0, False]
+        a.mouse = [900.0, 400.0, False]
         a.frame()
         s.run(1.0)
         self.assertEqual(a.bag, [])

@@ -37,7 +37,7 @@ stack; a stack you join it to takes it over.
 Each player controls their own backpack and stash. The mod makes no network calls and
 does not use a teammate's items or the separate Shared Stash mod. Its text
 follows the game's language: Korean (also with the Vanilla Korean Translation Revision mod),
-Simplified Chinese, and English for the rest.
+Simplified Chinese, Traditional Chinese, and English for the rest.
 
 **Sort by type** with the game's own stash sort button. With multiple tabs unlocked,
 click **Sorting: this tab** to change it to **Sorting: all tabs**, then **Sort Type**.
@@ -77,6 +77,10 @@ This may move items between tabs and change which tabs match next time you use F
 - To remove, close the game and move the **Quick Stack** folder out of **Mods**.
 
 ## Changes
+
+**0.1.9**
+
+- Added Traditional Chinese text.
 
 **0.1.8**
 

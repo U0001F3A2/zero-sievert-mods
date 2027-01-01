@@ -2522,12 +2522,16 @@ def t_track_enter_on_its_way_when_cleanup_fails_too():
 
 
 # ---------------------------------------------------------------------------------------------
-# Korean and Simplified Chinese: the language is LanguageGetCurrent()'s now, chosen when a text is shown
+# Korean, Simplified and Traditional Chinese: the language is LanguageGetCurrent()'s now, chosen when a text is shown
 KOREAN = ("korean", "corean")
 CHINESE = "chinese_simplified"
-LOCALIZED = KOREAN + (CHINESE,)
+TRADITIONAL = "chinese_traditional"
+LOCALIZED = KOREAN + (CHINESE, TRADITIONAL)
 HANGUL = re.compile("[\uac00-\ud7a3]")
 HANZI = re.compile("[\u4e00-\u9fff]")
+# characters of this mod's texts that only one of the game's two Chinese files has
+SIMPLIFIED_ONLY = re.compile("[丢仓会伤几击则务劳区医厨园圃复将库废开弹强归当态数无时机杀枪满状确离组经缓脚药获袭认试请负辐边还钟锻页饥饿验]")
+TRADITIONAL_ONLY = re.compile("[傷儲則務勞園場將廚廢強彈復態擊數時會機歸殺減滿無爐狀產確組經腳臥藥衰裡襲覺誌認請負輻遺還邊醫鍛鐘開離頁飢餓驗體]")
 SHORT_OF = {i: 0 for i in MATERIALS}
 
 
@@ -2536,6 +2540,7 @@ def in_language(text, lang):
     own, other = (HANGUL, HANZI) if lang in KOREAN else (HANZI, HANGUL)
     latin = [w for w in re.findall("[A-Za-z]{2,}", text) if w not in ("Lv", "kg")]
     assert own.search(text) and not other.search(text) and latin == [], (lang, text)
+    assert not (TRADITIONAL_ONLY if lang == CHINESE else SIMPLIFIED_ONLY).search(text), (lang, text)
 
 
 def mod_texts(g):
@@ -2609,11 +2614,19 @@ WORDS = {
                crate="箱子稀有度 x1.19", now="当前：2级", nxt="下一级：2 +1", button="升级 (2级 +1)", track="追踪",
                lines=["负重疲劳 x0.35", "耐力上限 +27.5", "负重上限 +8.2 kg"],
                store=["库存页 12/14", "库存页 13/14"], short="缺少：废金属, 胶带, 煤气管"),
+    "zht": dict(row="將健身房強化至 +1", armed="確認：將健身房強化至 +1", needs="健身房 +1 缺少材料：廢金屬 0/5、膠帶 0/3、瓦斯管 0/5",
+                ask="健身房 +1：廢金屬 x5、膠帶 x3、瓦斯管 x5。負重疲勞 x0.5 -> x0.35，"
+                    "最大耐力 +20 -> +27.5，最大負重 +6 kg -> +8.2 kg。再按一次即可強化。",
+                done="健身房已強化至 +1。負重疲勞 x0.5 -> x0.35，最大耐力 +20 -> +27.5，最大負重 +6 kg -> +8.2 kg",
+                pages="儲藏室已強化至 +1。儲藏頁面 +1（目前 13/14）",
+                crate="箱子稀有度 x1.19", now="目前：Lv 2", nxt="下一級：2 +1", button="升級 (Lv 2 +1)", track="追蹤",
+                lines=["負重疲勞 x0.35", "最大耐力 +27.5", "最大負重 +8.2 kg"],
+                store=["儲藏頁面 12/14", "儲藏頁面 13/14"], short="缺少：廢金屬, 膠帶, 瓦斯管"),
 }
 
 
 def words(lang):
-    return WORDS["ko" if lang in KOREAN else "zh"]
+    return WORDS["ko" if lang in KOREAN else "zh" if lang == CHINESE else "zht"]
 
 
 def t_lang_exact_texts():
@@ -2655,7 +2668,7 @@ def t_lang_exact_texts():
 
 def t_lang_other_languages_and_unknown_ones_are_english():
     base = {}
-    for lang in ("english", "german", "japanese", "chinese_traditional"):
+    for lang in ("english", "german", "japanese"):
         g = setup(language=lang)
         g.step(31)
         g.press("mr_slot_4")
@@ -2677,12 +2690,12 @@ def t_lang_other_languages_and_unknown_ones_are_english():
 def t_lang_every_label_has_every_language():
     g = setup()
     table = g.mod("ml_show")
-    for name, lang in (("ml_show_ko", "korean"), ("ml_show_zh", CHINESE)):
+    for name, lang in (("ml_show_ko", "korean"), ("ml_show_zh", CHINESE), ("ml_show_zht", TRADITIONAL)):
         other = g.mod(name)
         assert set(other) == set(table), (name, set(other) ^ set(table))
         for text in other.values():
             in_language(text, lang)
-    for name, lang in (("ml_names_ko", "korean"), ("ml_names_zh", CHINESE)):
+    for name, lang in (("ml_names_ko", "korean"), ("ml_names_zh", CHINESE), ("ml_names_zht", TRADITIONAL)):
         names = g.mod(name)
         assert len(names) == 13 and names[0] == "", names
         for text in names[1:]:
@@ -2716,6 +2729,22 @@ def t_lang_failed_payment_notices():
         in_language(g.toasts[-1], lang)
         assert len({first, full, g.toasts[-1]}) == 3
         quiet(g)
+
+
+def t_lang_traditional_failed_payments_word_for_word():
+    g = setup(short_removal=True, language=TRADITIONAL)
+    buy(g, GYM)
+    assert re.fullmatch(r"健身房 \+1 未能強化。請將材料移到背包或儲藏：(廢金屬|膠帶|瓦斯管)（已取出 \d+/\d+）。", g.toasts[-1]), g.toasts
+    g = setup(missing_fns=("crafting_remove_raw_materials", "inventory_add_item"), short_removal=True,
+              language=TRADITIONAL)
+    buy(g, GYM)
+    assert g.toasts[-1] == "健身房 +1 未能強化，且已取出的材料無法歸還。請查看模組日誌。", g.toasts
+    g = setup(case_hook="callers", bag_room=0, language=TRADITIONAL)
+    need = in_cases(g, GYM, 1)
+    g.items[need[0][0]], g.cased[need[0][0]] = 1, need[0][1] - 1
+    buy(g, GYM)
+    assert g.toasts[-1].startswith("背包已滿：離開掩體前請先取走腳邊箱子裡的材料，否則會遺失。健身房 +1 未能強化。"), g.toasts
+    quiet(g)
 
 
 def t_lang_change_renames_the_rows():

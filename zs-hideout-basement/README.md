@@ -9,7 +9,7 @@ There is no data.win patch and no `.bat`. It is a normal mod that you turn on in
   and use the normal build screen to build, upgrade, uninstall or put back a module.
 - **Effects:** modules in the basement work like modules anywhere else in the base.
 - **Languages:** its text follows the game's language: Korean (also with the Vanilla Korean Translation Revision
-  mod), Simplified Chinese, and English for the rest.
+  mod), Simplified and Traditional Chinese, and English for the rest.
 
 ## Limits
 

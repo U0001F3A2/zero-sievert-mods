@@ -24,30 +24,37 @@ def tabs():
             []]
 
 
-LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2}
-BAG = ("Bag", "가방", "背包")
-# Every notice, as the player sees it: (English, Korean, Simplified Chinese).
+LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2, "chinese_traditional": 3}
+BAG = ("Bag", "가방", "背包", "背包")
+# Every notice, as the player sees it: (English, Korean, Simplified Chinese, Traditional Chinese).
 NOTICES = {
     "failed": ("Trade From Stash stopped. Your bag and stash are as last saved.",
                "Trade From Stash가 중단됐습니다. 가방과 보관함은 마지막으로 저장된 상태입니다.",
-                "Trade From Stash 已停止。背包和库存保持上次保存时的状态。"),
+                "Trade From Stash 已停止。背包和库存保持上次保存时的状态。",
+                "Trade From Stash 已停止。背包與儲藏維持上次存檔時的狀態。"),
     "tables": ("Finish the deal or clear both tables first.", "먼저 거래를 끝내거나 양쪽 거래 칸을 비우세요.",
-                "请先完成交易，或清空买卖两侧的物品。"),
+                "请先完成交易，或清空买卖两侧的物品。",
+                "請先完成交易，或清空買賣兩側的物品。"),
     "no gear": ("Equip something first: with no gear at all your stash can't be shown here safely.",
                 "먼저 장비를 하나 이상 착용하세요. 장비가 없으면 여기서 보관함을 안전하게 열 수 없습니다.",
-                "请先装备至少一件物品。没有任何装备时，无法在此安全显示库存。"),
+                "请先装备至少一件物品。没有任何装备时，无法在此安全显示库存。",
+                "請先裝備至少一件物品。身上沒有任何裝備時，無法在此安全顯示儲藏。"),
     "collect": ("Collect works with your bag or at the stash, not while a tab is shown here.",
                 "보관함 페이지를 보는 동안에는 '수거'를 쓸 수 없습니다. 가방으로 돌아가거나 보관함에서 사용하세요.",
-                "显示库存页时无法使用“领取”。请切回背包，或打开库存后使用。"),
+                "显示库存页时无法使用“领取”。请切回背包，或打开库存后使用。",
+                "顯示儲藏頁面時無法使用「收取」。請切回背包，或打開儲藏箱後再使用。"),
     "rival": ("Trade From Stash is off: Sell from Stash is enabled too: use only one of the two.",
               "Sell from Stash가 켜져 있어 Trade From Stash가 꺼졌습니다. 둘 중 하나만 사용하세요.",
-                "Trade From Stash 已关闭。Sell from Stash 也已启用，请只使用其中一个。"),
+                "Trade From Stash 已关闭。Sell from Stash 也已启用，请只使用其中一个。",
+                "Trade From Stash 已關閉。Sell from Stash 也已啟用，請只使用其中一個。"),
     "no function": ("Trade From Stash is off: the game's function db_write was not found.",
                     "Trade From Stash가 꺼졌습니다. 필요한 게임 기능을 찾지 못했습니다.",
-                "Trade From Stash 已关闭。未找到所需的游戏功能。"),
+                "Trade From Stash 已关闭。未找到所需的游戏功能。",
+                "Trade From Stash 已關閉。找不到所需的遊戲功能。"),
     "no bridge": ("Trade From Stash is off: the game's GML interface was not found.",
                   "Trade From Stash가 꺼졌습니다. 필요한 게임 기능을 찾지 못했습니다.",
-                "Trade From Stash 已关闭。未找到所需的游戏功能。"),
+                "Trade From Stash 已关闭。未找到所需的游戏功能。",
+                "Trade From Stash 已關閉。找不到所需的遊戲功能。"),
 }
 
 

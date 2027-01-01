@@ -11,37 +11,48 @@ def full(free=1, item="a"):
     return [loot(item, 10 - free)] + [loot("b", 10, i) for i in range(1, 88)]
 
 
-# Every notice, as the player sees it: (English, Korean, Simplified Chinese).
+# Every notice, as the player sees it: (English, Korean, Simplified Chinese, Traditional Chinese).
 NOTICES = {
     "stored": ("Quick Stack stored 3 items from 1 stack.", "가방의 스택 1개에서 물품 3개를 보관했습니다.",
-                "已将背包中的 1 组物品（共 3 件）存入库存。"),
+                "已将背包中的 1 组物品（共 3 件）存入库存。",
+                "已將背包中的 1 個堆疊（共 3 件物品）存入儲藏箱。"),
     "skipped": ("Quick Stack stored 1 item from 1 stack. Skipped protected tabs (1).",
                 "가방의 스택 1개에서 물품 1개를 보관했습니다. 보호된 페이지(1)는 건너뛰었습니다.",
-                "已将背包中的 1 组物品（共 1 件）存入库存。已跳过受保护的库存页（1）。"),
+                "已将背包中的 1 组物品（共 1 件）存入库存。已跳过受保护的库存页（1）。",
+                "已將背包中的 1 個堆疊（共 1 件物品）存入儲藏箱。已跳過受保護的儲藏頁面（1）。"),
     "nothing": ("Quick Stack stored nothing: nothing to store, or no room.",
                 "보관할 물품이 없거나 공간이 부족합니다.",
-                "没有可存放的物品，或空间不足。"),
+                "没有可存放的物品，或空间不足。",
+                "沒有可存放的物品，或空間不足。"),
     "interrupted": ("Quick Stack stopped after 1 item. Press F10 again to continue.",
                     "물품 1개를 보관한 뒤 중단됐습니다. 계속하려면 F10을 다시 누르세요.",
-                "存放 1 件物品后已停止。再按一次 F10 可继续。"),
+                "存放 1 件物品后已停止。再按一次 F10 可继续。",
+                "存放 1 件物品後已停止。再按一次 F10 可繼續。"),
     "failed": ("Quick Stack stopped after 0 items. Last transfer cancelled.",
                "물품 0개를 보관한 뒤 중단됐습니다. 마지막 이동은 취소됐습니다.",
-                "存放 0 件物品后已停止。最后一次转移已取消。"),
+                "存放 0 件物品后已停止。最后一次转移已取消。",
+                "存放 0 件物品後已停止。最後一次移動已取消。"),
     "check": ("Quick Stack stopped. Check your bag and stash before continuing.",
               "Quick Stack이 중단됐습니다. 계속하기 전에 가방과 보관함을 확인하세요.",
-                "Quick Stack 已停止。请先检查背包和库存，再继续操作。"),
+                "Quick Stack 已停止。请先检查背包和库存，再继续操作。",
+                "Quick Stack 已停止。請先檢查背包和儲藏箱，再繼續操作。"),
     "pending": ("Quick Stack has items to return. Make room in your bag and press F10.",
                 "돌려받을 물품이 있습니다. 가방에 공간을 만든 뒤 F10을 누르세요.",
-                "有物品待归还。请在背包中腾出空间，然后按 F10。"),
+                "有物品待归还。请在背包中腾出空间，然后按 F10。",
+                "有物品待歸還。請先在背包騰出空間，再按 F10。"),
     "returned": ("Quick Stack returned the remaining items.", "남은 물품을 가방에 돌려놓았습니다.",
-                "剩余物品已放回背包。"),
+                "剩余物品已放回背包。",
+                "剩餘物品已放回背包。"),
     "open": ("Close your inventory, then press F10.", "소지품 화면을 닫은 뒤 F10을 누르세요.",
-                "请先关闭物品栏，再按 F10。"),
+                "请先关闭物品栏，再按 F10。",
+                "請先關閉背包，再按 F10。"),
     "closing": ("Inventory is closing. Press F10 again.", "소지품 화면이 닫히는 중입니다. F10을 다시 누르세요.",
-                "物品栏正在关闭，请再按一次 F10。"),
+                "物品栏正在关闭，请再按一次 F10。",
+                "背包正在關閉，請再按一次 F10。"),
 }
-KEEP = ("Keep in bag on/off", "가방에 남기기 켜기/끄기", "保留在背包：开/关")
-LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2}
+KEEP = ("Keep in bag on/off", "가방에 남기기 켜기/끄기", "保留在背包：开/关", "保留在背包：開/關")
+LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2,
+             "chinese_traditional": 3}
 
 
 def situation(name, lang):
@@ -632,6 +643,24 @@ class QuickStack(unittest.TestCase):
                     self.assertLessEqual(len(g.notices[-1]), 200)
                     if at:
                         self.assertEqual(re.findall("[A-Za-z]{2,}", texts[at].replace("Quick Stack", "")), [])
+
+    def test_every_text_has_every_language(self):
+        """Each call hands over four texts, and no Traditional one borrows a Simplified character."""
+        source = (ROOT / "mod" / "init.script").read_text(encoding="utf-8")
+        calls = [line for line in source.splitlines() if 'QkNotice("' in line]
+        self.assertEqual(len(calls), 5)
+        pairs = []
+        for line in calls:
+            texts = re.findall('"([^"]*)"', line)
+            self.assertEqual(len(texts), 4, line)
+            pairs.append(texts[2:])
+        for name in ("_zh", "_zht"):
+            self.assertEqual(len(re.findall(rf"(?:let )?\b{name} = ", source)), 5, name)
+        pairs += [texts[2:] for texts in list(NOTICES.values()) + [KEEP]]
+        for simplified, traditional in pairs:
+            self.assertNotEqual(simplified, traditional)
+            traditional.encode("big5")       # Taiwan's character set: a Simplified form raises here
+        self.assertEqual({len(texts) for texts in list(NOTICES.values()) + [KEEP]}, {4})
 
     def test_the_menu_row_follows_the_language(self):
         for lang, at in LANGUAGES.items():

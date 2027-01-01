@@ -38,7 +38,7 @@ During a raid (or anywhere outside the hideout), with the Forge at level 3 or mo
   raid.
 - **Prologue:** leftovers made in the prologue raid are dropped (the game reports no extraction
   there). The scrap itself always goes straight to your bag.
-- **Languages:** English, Korean and Simplified Chinese, following the game's setting (the Vanilla Korean
+- **Languages:** English, Korean, Simplified and Traditional Chinese, following the game's setting (the Vanilla Korean
   Translation Revision mod's Korean too). The log is always English.
 - **Hideout:** the mod's Scrap is taken away and the game's own Scrap (with its popup) works as always.
 
@@ -65,7 +65,7 @@ Copy `mod/` to `<game>/Mods/Field Scrap/` and enable **Field Scrap** in the game
 The mod logs to `%LOCALAPPDATA%\ZERO_Sievert\mod_logs\field_scrap.log` (with `FS_PROBE` on).
 
 1. With the Forge below level 3: no Scrap row in a raid; the log says `the Forge is below level 3`.
-2. At level 3, the log has `loaded v0.6.1`, `probe: inventory_add_item found: 1` and `Scrap row on N items`.
+2. At level 3, the log has `loaded v0.6.2`, `probe: inventory_add_item found: 1` and `Scrap row on N items`.
 3. Scrap a gun with a scope from a crate: one click, no popup; the scope and rounds are in your bag.
 4. With a part-filled stack of that scrap in the bag, scrap again: the stack grows, on screen too, and the
    counts are still right after closing and opening the inventory.

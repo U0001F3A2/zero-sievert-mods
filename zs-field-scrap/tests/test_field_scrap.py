@@ -1294,7 +1294,7 @@ class FieldScrapTests(Base):
 
     def test_the_load_line_names_the_version(self):
         g = self.game()
-        self.assertTrue(any(l.endswith("loaded v0.6.1") for l in g.logs), g.logs)
+        self.assertTrue(any(l.endswith("loaded v0.6.2") for l in g.logs), g.logs)
 
 
 def hideout_amount(g, loot, kind):
@@ -1452,12 +1452,30 @@ class OptionTests(Base):
 
     def test_the_options_are_in_the_players_language(self):
         for lang, want in (("korean", ["대장간 없이 사용", "폐기물 100%", "꺼짐"]), ("corean", ["대장간 없이 사용", "폐기물 100%", "꺼짐"]),
-                           ("chinese_simplified", ["无需锻造台", "100%废料", "关"]), ("german", ["No Forge needed", "100% scrap", "OFF"])):
+                           ("chinese_simplified", ["无需锻造台", "100%废料", "关"]),
+                           ("chinese_traditional", ["不需要鍛造爐", "100% 廢料", "關閉"]), ("german", ["No Forge needed", "100% scrap", "OFF"])):
             g = Game(strict_and_or=self.STRICT, lang=lang)
             self.assertEqual(g.labels(), ["Field Scrap: %s [%s]" % (w, want[2]) for w in want[:2]])
             self.assertEqual([d["label"] for d in g.settings.values()], ["Field Scrap: " + w for w in want[:2]])
             g.set_language("english")
             self.assertEqual(g.labels()[0], "Field Scrap: No Forge needed [OFF]")
+            self.assertEqual(g.code_failures, [])
+
+
+    def test_the_answers_to_a_click_and_the_server_settings_are_in_the_players_language(self):
+        en = (["Off", "On"], "100% scrap [ON]", "this option can't be changed now. In co-op only the host can.")
+        ko = (["꺼짐", "켜짐"], "폐기물 100% [켜짐]", "지금은 이 옵션을 바꿀 수 없습니다. 협동에서는 호스트만 바꿀 수 있습니다.")
+        for lang, (labels, on, refused) in {
+                "english": en, "german": en, "korean": ko, "corean": ko,
+                "chinese_simplified": (["关", "开"], "100%废料 [开]", "现在无法更改此选项。合作中只有主机可以更改。"),
+                "chinese_traditional": (["關閉", "開啟"], "100% 廢料 [開啟]",
+                                        "目前無法變更此選項。合作中只有主機可以變更。")}.items():
+            g = Game(strict_and_or=self.STRICT, lang=lang)
+            self.assertEqual([list(d["labels"]) for d in g.settings.values()], [labels, labels], lang)
+            g.press("full_amount")
+            g.coop_active, g.coop_host = True, False
+            g.press("full_amount")
+            self.assertEqual(g.messages, ["Field Scrap: " + on, "Field Scrap: " + refused], lang)
             self.assertEqual(g.code_failures, [])
 
 
@@ -1473,6 +1491,9 @@ KO_NAMES = {"ak74": "AK-74", "pm": "권총", "gun_none": "장난감 총", "canne
 ZH_NAMES = {"ak74": "AK-74", "pm": "手枪", "gun_none": "玩具枪", "canned_meat": "肉罐头",
             "mod_scope_pso": "瞄具", "mod_mag_ak_30": "弹匣", "ammo_545x39": "步枪弹",
             "scrap_weapon": "枪械废料", "scrap_material": "废料", "scrap_food": "食物废料"}
+ZHT_NAMES = {"ak74": "AK-74", "pm": "手槍", "gun_none": "玩具槍", "canned_meat": "肉罐頭",
+             "mod_scope_pso": "瞄準鏡", "mod_mag_ak_30": "彈匣", "ammo_545x39": "步槍彈",
+             "scrap_weapon": "廢武器", "scrap_material": "廢材料", "scrap_food": "廢食物"}
 EN_NAMES = {"ak74": "AK-74", "pm": "PM", "gun_none": "Toy gun", "canned_meat": "Canned meat",
             "mod_scope_pso": "PSO", "mod_mag_ak_30": "AK magazine", "ammo_545x39": "5.45x39",
             "scrap_weapon": "Scrap weapon", "scrap_material": "Scrap material", "scrap_food": "Scrap food"}
@@ -1551,8 +1572,33 @@ ZH = {
     "off": "Field Scrap已关闭：找不到所需的游戏功能。详情见mod_logs/field_scrap.log。",
     "no list": "Field Scrap已关闭：无法读取游戏的物品列表。",
 }
+ZHT = {
+    "row": "連同配件分解",
+    "plain": "已分解「AK-74」，獲得 69 個廢武器，並退回 2 個配件與 30 發彈藥。",
+    "one part": "已分解「AK-74」，獲得 69 個廢武器，並退回 1 個配件。",
+    "rounds": "已分解「AK-74」，獲得 69 個廢武器，並退回 30 發彈藥。",
+    "bare": "已分解「AK-74」，獲得 69 個廢武器。",
+    "stack": "已分解 4 個「肉罐頭」，獲得 24 個廢食物。",
+    "all": "已分解「AK-74」與 2 個配件，獲得 69 個廢武器與 5 個廢材料，並退回 30 發彈藥。",
+    "all, one part": "已分解「AK-74」與 1 個配件，獲得 69 個廢武器與 4 個廢材料。",
+    "later": "已分解「AK-74」，獲得 69 個廢武器。其餘物品會在關閉背包畫面且背包有空間後放入。",
+    "some given": "分解所得的物品有一部分已加入背包，其餘的仍然放不下。",
+    "given": "分解所得的物品已加入背包。",
+    "no room": "背包空間不足，放不下 69 個廢武器。",
+    "trader": "只能分解自己攜帶或在突襲中找到的物品，商人與儲藏中的物品無法分解。",
+    "guest": "合作中只有主機能分解容器裡的物品，請先移到背包。",
+    "gun stack": "一次只能分解一把槍，請先分割堆疊。",
+    "protected": "「AK-74」已受保護，無法分解。",
+    "no scrap": "「玩具槍」無法分解。",
+    "no scrap item": "「AK-74」無法分解：遊戲中沒有對應的廢料。",
+    "no amount": "「AK-74」無法分解：遊戲未提供廢料數量。",
+    "not taken": "無法從那裡取出「AK-74」，請先移到背包。",
+    "hideout": "在掩體中可使用遊戲內建的分解功能，請重新開啟選單。",
+    "off": "Field Scrap 已關閉：找不到所需的遊戲功能。詳情請見 mod_logs/field_scrap.log。",
+    "no list": "Field Scrap 已關閉：無法讀取遊戲的物品清單。",
+}
 TEXTS = {"english": (EN_NAMES, EN), "german": (EN_NAMES, EN), "korean": (KO_NAMES, KO), "corean": (KO_NAMES, KO),
-         "chinese_simplified": (ZH_NAMES, ZH)}
+         "chinese_simplified": (ZH_NAMES, ZH), "chinese_traditional": (ZHT_NAMES, ZHT)}
 
 
 class LanguageTests(Base):
@@ -1680,7 +1726,7 @@ class LanguageTests(Base):
     def test_a_language_switch_renames_the_parts_row_and_only_it(self):
         g = self.lang_raid("english")
         before = mine(g)
-        for lang in ("korean", "corean", "chinese_simplified", "german", "corean", "english"):
+        for lang in ("korean", "corean", "chinese_simplified", "chinese_traditional", "german", "corean", "english"):
             g.set_language(lang)
             g.names = dict(TEXTS[lang][0])
             row = TEXTS[lang][1]["row"]
@@ -1704,6 +1750,12 @@ class LanguageTests(Base):
         g.set_language("corean")
         self.assertEqual(g.action_scans, scans)
         self.ok(g)
+        for lang in TEXTS:                             # the same language picked again
+            g = self.lang_raid(lang)
+            scans = g.action_scans
+            g.set_language(lang)
+            self.assertEqual(g.action_scans, scans, lang)
+            self.ok(g)
 
     def test_a_switch_in_the_hideout_adds_no_row_and_the_next_raid_has_the_new_one(self):
         g = self.lang_raid("korean")
@@ -1719,7 +1771,7 @@ class LanguageTests(Base):
         self.ok(g)
 
     def test_a_menu_open_during_the_switch_still_answers(self):
-        for name in (EN["row"], KO["row"], ZH["row"]):
+        for name in (EN["row"], KO["row"], ZH["row"], ZHT["row"]):
             for lang in TEXTS:
                 g = self.lang_raid(lang)
                 ak = gun("ak74", mods={"scope": "mod_scope_pso"})
