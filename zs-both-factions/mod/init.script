@@ -12,10 +12,14 @@
 --                           off for the whole raid once the ending's room is there.
 --   reputation_changed      a drop with either faction is put back.
 --   map generation          quest flags are hidden for a few frames while one map piece is chosen (see df_map).
+-- A joined faction that is neither of the two comes from another mod (the game never writes one): this mod
+-- then leaves that faction, all reputation and the cap alone until the save is back to the two or none.
+-- ZS+ (1.9.9 and later) has its own rules for members of several factions, the Left Behind included. There this
+-- mod only switches those rules on and tells ZS+ which of the two you joined (see df_zs_step).
 -- What the game saves stays vanilla (one joined faction, or none when it saves beside the other leader).
 
 df_name = "Both Factions (No Patch)"    -- must match meta.ini name (the game's mod registry key)
-df_version = "v0.2.0"
+df_version = "v0.3.0"
 df_id = "both_factions_np"              -- must match meta.ini id
 
 df_ga = "Green Army"
@@ -34,11 +38,15 @@ df_in_cc = false
 df_flag_mine = false    -- this mod turned end_game_all_friends on
 df_ending = false
 df_busy = false         -- this mod is writing reputation
+df_foreign = false      -- another mod's faction is joined: hands off
 df_hidden = []          -- quest flags hidden during map generation: [kind, holder, key, value]
 
 -- co-op: the map changes are on only when every player has them (see df_coop_step)
 df_map_rule = 1         -- raise it when the map changes below differ from an older version's
 df_coop_wait = 0
+df_zs = false           -- ZS+ runs the factions
+df_lb = "The Left Behind"   -- the faction ZS+ adds
+df_zs_left = false      -- this save was played with ZS+'s own rules and ZS+ is gone
 df_raid_rule = 0        -- the rule this raid's map was made with (0: the map changes were off)
 
 df_needed_api = ["variable_global_get", "variable_global_set", "asset_get_index", "method", "is_method", "is_array", "array_length", "array_set", "instance_number", "instance_find", "instance_exists", "variable_instance_get"]
@@ -236,6 +244,14 @@ df_is_pair = func(_faction) {
     return _faction == df_cc
 }
 
+-- Another mod's faction is the joined one
+df_is_foreign = func(_cur) {
+    if !IsString(_cur) { return false }
+    if _cur == "" { return false }
+    if df_zs_left and (_cur == df_lb) { return false }
+    return !df_is_pair(_cur)
+}
+
 df_flag = func(_on) {
     if _on {
         if df_api.variable_global_get("end_game_all_friends") != true {
@@ -260,6 +276,12 @@ df_load = func() {
         if !df_joined(_cur) { df_join(_cur) }
     }
     df_ready = true
+    if df_zs_found() { return df_zs_start(_cur) }
+    df_zs = false
+    df_map_rule = 1
+    -- ZS+ keeps its own note of the Left Behind in the save, so the membership is back when ZS+ is
+    df_zs_left = (FileDataRead("zs", 0) == 1) and (df_api.variable_global_get("zsmp") == undefined)
+    if df_is_foreign(_cur) { return undefined }
     if df_in_cc {
         if df_rep(df_ga) < df_rescue_rep { df_set_rep(df_ga, df_rescue_rep) }
     }
@@ -267,6 +289,66 @@ df_load = func() {
         if df_rep(df_cc) < df_rescue_rep { df_set_rep(df_cc, df_rescue_rep) }
     }
     df_log("loaded: Green Army " + String(df_in_ga) + " (" + String(df_rep(df_ga)) + "), Crimson " + String(df_in_cc) + " (" + String(df_rep(df_cc)) + "), game says '" + String(_cur) + "'")
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- ZS+. It keeps the answer to "may a player be in several factions?" in global.zsmp_dfc (v, and t: when it was
+-- worked out, good for a second) and the joined ones in global.zsmp_dfm (ga, cc, lb). While the answer is yes ZS+
+-- does the joining, the reputation and the map pieces itself. Older versions lack these two: then this mod works as
+-- without ZS+ and leaves the Left Behind alone.
+-- ---------------------------------------------------------------------------------------------
+
+df_zs_found = func() {
+    let _answer = df_api.variable_global_get("zsmp_dfc")
+    let _joined = df_api.variable_global_get("zsmp_dfm")
+    if !IsStruct(_answer) { return false }
+    if !IsStruct(_joined) { return false }
+    if StructGet(df_api, "current_time_get") == undefined { return false }
+    return StructExists(_answer, "t") and StructExists(_answer, "v") and StructExists(_joined, "ga") and StructExists(_joined, "cc") and StructExists(_joined, "lb")
+}
+
+-- Runs every frame, also without a player (a map is being made then)
+df_zs_answer = func(_on) {
+    let _answer = df_api.variable_global_get("zsmp_dfc")
+    if IsStruct(_answer) {
+        let _now = StructGet(df_api, "current_time_get")
+        StructSet(_answer, "t", _now())
+        StructSet(_answer, "v", _on)
+    }
+}
+
+-- What ZS+ and this mod know about the two factions, added up
+df_zs_share = func() {
+    let _joined = df_api.variable_global_get("zsmp_dfm")
+    if !IsStruct(_joined) { return undefined }
+    if df_in_ga { StructSet(_joined, "ga", true) }
+    else {
+        if StructGet(_joined, "ga") == true {
+            df_join(df_ga)
+            df_log("joined: " + df_ga)
+        }
+    }
+    if df_in_cc { StructSet(_joined, "cc", true) }
+    else {
+        if StructGet(_joined, "cc") == true {
+            df_join(df_cc)
+            df_log("joined: " + df_cc)
+        }
+    }
+}
+
+df_zs_start = func(_cur) {
+    if !df_zs { df_log("ZS+ found: it runs the factions") }
+    if FileDataRead("zs", 0) != 1 { FileDataWrite("zs", 1) }
+    df_zs = true
+    df_map_rule = 2
+    df_zs_answer(true)
+    df_zs_share()
+    -- an older version of this mod can have saved "no faction" beside a leader
+    if _cur == "" {
+        if df_in_ga { df_api.variable_global_set("faction_joined", df_ga) }
+        else { if df_in_cc { df_api.variable_global_set("faction_joined", df_cc) } }
+    }
 }
 
 df_close_to = func(_object, _x, _y) {
@@ -311,7 +393,15 @@ df_player_step = func(_inst) {
         df_load()
     }
     df_coop_step()
+    if df_zs { return df_zs_share() }
     let _cur = df_api.variable_global_get("faction_joined")
+    if df_is_foreign(_cur) {
+        if !df_foreign { df_log("another mod's faction is joined ('" + _cur + "'): hands off") }
+        df_foreign = true
+        df_flag(false)
+        return undefined
+    }
+    df_foreign = false
     if df_is_pair(_cur) {
         if !df_joined(_cur) {
             -- this mod only ever writes a joined faction or "": the game has just joined this one
@@ -330,8 +420,16 @@ df_player_step = func(_inst) {
 
 df_on_rep = func(_faction, _old, _new) {
     if df_busy or df_dead { return undefined }
-    if !df_is_pair(_faction) { return undefined }
+    if !(df_is_pair(_faction) or (_faction == df_lb)) { return undefined }
     if !df_setup() { return undefined }
+    if df_zs_found() {
+        -- While its answer is no (a long load, a squad that doesn't agree) ZS+ cuts a rival faction to 249 and
+        -- saves. This runs before that save. Other changes are ZS+'s business.
+        if (_new == 249) and (_old > 249) { df_set_rep(_faction, _old) }
+        return undefined
+    }
+    if _faction == df_lb { return undefined }
+    if df_is_foreign(df_api.variable_global_get("faction_joined")) { return undefined }
     if _new < _old {
         df_set_rep(_faction, _old)
     } else {
@@ -464,10 +562,16 @@ df_map = func() {
             if df_map_on() { df_raid_rule = df_map_rule }
         }
         if df_raid_rule == df_map_rule {
+            -- with ZS+ too: one visible flag gives the same piece whatever its answer is at that moment
             if (_step == "zakov0") or (_step == "zakov1") { df_hide_zakov() }
             if _step == "mall" { df_hide_mall() }
             if ArrayLength(df_hidden) > 0 { df_log("map, " + _step + ": " + String(ArrayLength(df_hidden)) + " quest flags hidden") }
         }
+    }
+    if df_zs {
+        -- ZS+ makes its map pieces by the same answer: no while a squad that doesn't agree gets its map
+        let _making = (_state >= 0) and (_state < 20)
+        df_zs_answer(!_making or (df_raid_rule == df_map_rule))
     }
 }
 
@@ -486,6 +590,12 @@ EventAssignFunction("mod_unload", func() {
     if df_api != undefined {
         df_unhide()
         df_flag(false)
+        if df_zs {
+            -- out of date: ZS+ works out its own answer again
+            let _answer = df_api.variable_global_get("zsmp_dfc")
+            if IsStruct(_answer) { StructSet(_answer, "t", -1000000) }
+            df_zs = false
+        }
     }
     -- this machine no longer changes maps: tell the squad
     CoopPlayerStateSet("map_rule", 0)
