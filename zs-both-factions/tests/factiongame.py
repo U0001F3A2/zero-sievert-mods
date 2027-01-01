@@ -108,7 +108,7 @@ class Game:
         return {"ModLog": lambda e, t: g.logs.append(t), "ShowDebugMessage": lambda e, t: None,
                 "StructExists": lambda e, s, k: k in S(s), "StructGet": lambda e, s, k: s.get(k) if isinstance(s, dict) else None,
                 "StructSet": lambda e, s, k, v: S(s).__setitem__(k, v), "StructRemove": lambda e, s, k: S(s).pop(k, None) and None,
-                "StructGetNames": lambda e, s: list(S(s)), "ScriptGet": sget, "IsStruct": lambda e, v: isinstance(v, dict),
+                "StructGetNames": lambda e, s: list(S(s)), "ScriptGet": sget, "IsString": lambda e, v: isinstance(v, str), "IsStruct": lambda e, v: isinstance(v, dict),
                 "ArrayLength": lambda e, a: float(len(a)), "ArrayPush": push, "String": lambda e, v: str(v),
                 "CoopIsActive": lambda e: g.coop or len(g.net.games) > 1, "GameIsInHub": lambda e: g.in_hub,
                 "CoopIsAuthority": lambda e: g.slot == 0, "CoopGetLocalSlot": lambda e: float(g.slot),

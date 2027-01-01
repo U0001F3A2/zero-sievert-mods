@@ -62,7 +62,8 @@ Target: ZERO Sievert 1.5.1, Mod API 5 (Catspeak). Facts below cite the official 
   `LootTake`: hub, quest item, `ItemExists`, size, JSON ≤ 2500 chars (see Protocol).
 - **Withdraw**: click a shared item → host reserves it → client `InventoryAdd`s in chunks of
   `ItemGetStackLimit` (read now) → client reports how many were added → host removes or reduces it.
-  Drag inside the panel moves an item (own drag, not the game's).
+  Drag inside the panel moves an item (own drag, not the game's); let go on the bag's grid
+  (132..644, 224..928 in `inventory_exec_shared.ui`) it is taken out as by a click.
 - **Items are kept unturned** on shared pages (rotation 0) — avoids the undocumented sprite
   origin / rotation domain; the full loot struct (all keys but `placement`) is stored untouched.
 
@@ -162,8 +163,11 @@ No API makes the shared stash a material, sell or quest source, so items come to
   need, or after this host rolled back to a save where the entry id holds something else. So
   `SsDeliver` adds nothing when the loot is not `it`, and otherwise at most
   `min(n, tracked need − bag − personal stash)` read at that moment; `done` reports what was added.
-- **Take tracked** (stash screen): per item, tracked need (crafts + quests) − bag − personal
-  stash − pending.
+- **Take tracked** (stash screen): per item, tracked need (crafts + quests) − bag − pending. Not
+  − personal stash (v1.3.5): what is short comes by itself, so the button had nothing left to do,
+  and said so about items the game marks as tracked. The game's counts include what filled
+  containers hold (`stash_get_total_of_item`), so one scrap box can cover every need. Its records
+  carry `b : true`: the checks before sending and on delivery count the bag alone too (`SsHeldFor`).
 - **Tracked needs are kept supplied** (`SsAutoSupply`, every second, hideout only, on the
   tracking player's game, any screen). For each item in the shared view with a tracked need of
   any kind (build-site Track, bench recipe, quest; kinds the docs don't list too), it takes need −
@@ -344,16 +348,20 @@ same item, quantity under `item_get_stack_max`; the stack joined keeps its own f
   full stash, v1.3.1 host/guest). The conservation fuzzers give stackables durability 100 three
   times in four so deposits join, and print the number of joins.
 
-## Languages (v1.4.0, v1.3.4)
+## Languages (v1.4.0, v1.3.4; Traditional Chinese v1.3.6)
 
 - English, Korean (`korean`, and `corean` of the Vanilla Korean Translation Revision mod) and
-  Simplified Chinese; any other language gets English. `SsT(en, ko, zh)` picks the text when it is
-  shown, on the machine that shows it. Shared state, journals and answers carry codes only.
-- `SsSay(en, ko, zh)` logs the English text and shows the player's.
+  Simplified and Traditional Chinese (`chinese_simplified`, `chinese_traditional`); any other language
+  gets English. `SsT(en, ko, zh, zht)` picks the text when it is shown, on the machine that shows it. Shared state, journals and answers carry codes only.
+- `SsSay(en, ko, zh, zht)` logs the English text and shows the player's.
 - The menu entry's name is its label. English keeps the descriptor `shared_stash_coop.put`
   (lang/english.csv); Korean and Chinese are plain-text names, because rows for a language another mod
-  adds may not stick. `item_action` takes all three.
+  adds may not stick. `item_action` takes all four.
 - `language_changed` renames the menu entry (only if it is in the menu) and the old key, and drops the
   message on the panel. `enter_hub` sets both again, for a language added after this mod was loaded.
 - BoldPixels has only Latin letters: Korean and Chinese labels are measured and drawn in the game's font.
-- Tests: `tests/test_lang.py`.
+- Traditional Chinese takes the game's own words (its chinese_traditional.csv): 儲藏 (stash), 儲藏頁面
+  (stash page), 掩體 (hideout), 追蹤 (track), 快速欄位 (quick slot), 耐久度, 主機, 背包. It is not the
+  Simplified text converted.
+- Tests: `tests/test_lang.py` (`SS_MOD_DIR=build/v1.3.6` for the live line; of the whole suite only
+  `test_stack.py` fails there, as builds before v1.4.0 don't stack).

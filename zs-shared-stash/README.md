@@ -14,13 +14,14 @@ brings shared items to your bag for you:
   comes out; the rest of a stack stays shared.
 - **Selling:** take what you want to sell out of the shared stash at your stash first (the shared
   page is not shown on trader screens), sell it, and put back what you don't sell.
-- **Take tracked** at your stash does the same as Track at once, for everything you track.
+- **Take tracked** at your stash fills your bag up to the amounts you track, also when your
+  personal stash already holds enough.
 - Every item's tooltip says how many the shared stash holds ("In shared stash: 12").
 
 Game 1.5.1, Mod API 5. Every player in the squad needs the mod, the same version.
 
-Languages: English, Korean and Simplified Chinese, following the game's setting (the Vanilla Korean
-Translation Revision mod's Korean too). Players in one squad can use different languages.
+Languages: English, Korean, Simplified Chinese and Traditional Chinese, following the game's setting
+(the Vanilla Korean Translation Revision mod's Korean too). Players in one squad can use different languages.
 
 ## Install
 
@@ -60,11 +61,12 @@ the shared page closes at once.
   rest takes a new place. A stack someone is taking out is left alone, and stacks that differ in
   durability or mod data stay apart. When the stash is full, an item goes in only if stacks can
   hold all of it. Stacks that were already there before v1.4.0 stay as they are.
-- **Take out:** click an item. It goes into your bag. A stack that doesn't fit comes out in part,
+- **Take out:** click an item, or drag it onto your bag. It goes into your bag. A stack that doesn't fit comes out in part,
   and the rest stays in the shared stash.
 - **Move:** drag an item within the page, or onto a page button 1–5.
-- **Take tracked** (stash screen): takes what your tracked crafts and quests still need, beyond
-  what your bag and personal stash hold. Only that much: a bigger stack comes out in part.
+- **Take tracked** (stash screen): brings what your tracked crafts and quests ask for, up to that
+  amount in your bag. What your personal stash holds doesn't count here, scrap boxes included. A
+  bigger stack comes out in part.
 - **Track** on a base module, recipe or quest brings what it lacks by itself (see above). An
   item you still track that you put in the shared stash comes back to you: untrack it to share it.
 - Clicking one of the game's own page tabs shows your stash again.

@@ -18,10 +18,10 @@ from zsbase import BED, GARDEN, GYM, KITCHEN, STORAGE, Game, GameAbort  # noqa: 
 
 STRICT = False
 BASEMENT_SLOTS = list(range(7, 15))
-# the hatches' prompts, down and up: (English, Korean, Simplified Chinese)
-DOWN = ("Climb down to the basement", "지하실로 내려가기", "下到地下室")
-UP = ("Climb up to the bunker", "벙커로 올라가기", "返回地堡")
-LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2}
+# the hatches' prompts, down and up: (English, Korean, Simplified Chinese, Traditional Chinese)
+DOWN = ("Climb down to the basement", "지하실로 내려가기", "下到地下室", "往下爬到地下室")
+UP = ("Climb up to the bunker", "벙커로 올라가기", "返回地堡", "往上爬回掩體")
+LANGUAGES = {"english": 0, "german": 0, "korean": 1, "corean": 1, "chinese_simplified": 2, "chinese_traditional": 3}
 
 
 def game(**kw):

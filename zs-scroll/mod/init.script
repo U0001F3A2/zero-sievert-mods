@@ -1,0 +1,479 @@
+-- Scroll Everything - ZERO Sievert 1.5.2, Mod API 5
+--
+-- The mouse wheel turns what the game makes you click:
+--   * stash: over the stash grid or its page tabs, the previous / next unlocked page
+--   * workbench: over the category list, the previous / next category. Over the recipes the game turns
+--     the pages of a long category itself; past the last (first) page this mod goes on to the next
+--     (previous) category, so the wheel runs through every recipe
+--   * trader: over the shelf tabs, the previous / next shelf with something on it (the game scrolls the
+--     shelf itself)
+--   * PDA: over the tab keys or the title line, the previous / next tab
+-- Everything else that is longer than its box (quests, dialogue, the trader's shelf, settings) already
+-- scrolls in the game and is left alone.
+--
+-- Each notch makes the very call the click makes (ui_stash_populate, ux_bench_open_mode,
+-- ui_trader_populate, pda_tab_step), so the page left is saved as the game saves it. Changing a stash page
+-- rebuilds the grid from the save: nothing is done while a mouse button is down or an item is dragged, with a
+-- menu or a question open over the screen, or with the pointer on another mod's panel.
+--
+-- Mods draw after the game's screens, so what is changed here is laid out and drawn on the next frame.
+-- No game file or .ui is replaced: other mods' versions of these screens keep working.
+--
+-- The places come from the buttons and grids that are really on the screen, found by the names the game
+-- gives them, so versions of these screens that other mods bring (Quality of Life, ZS+) are followed. A
+-- screen that lacks them is not the game's any more and is left alone, and so is a page another mod's own
+-- wheel turned on the same frame.
+--
+-- The game functions come through its undocumented GML interface, as in Trade From Stash. A screen whose
+-- functions are missing is switched off by itself; without the common ones the mod says so and stays off.
+
+SW_NAME = "Scroll Everything"
+SW_ID = "scroll_everything"
+SW_VERSION = "v0.1.1"
+SW_PROBE = 3               -- log this many turns on each screen, for the first test in the game
+SW_MAX_ERRORS = 3
+SW_STASH_TABS = 14         -- the game's stash tabs, for a stash screen without them
+SW_NEEDS = {
+    common : ["uiGetData", "__uiGlobal", "uiLayerGetRoot", "uiFindRelaxed", "ux_layer_live", "mods_api5_ui_mouse_over"],
+    stash : ["ui_stash_populate"],
+    workbench : ["ux_bench_pages", "ux_bench_open_mode", "ux_bench_turn_page"],
+    trader : ["ui_trader_is_open", "ui_trader_populate"],
+    pda : ["pda_input_live", "pda_tab_step"],
+    sound : ["ux_ui_sound"]
+}
+
+sw_api = undefined         -- the game's GML interface
+sw_fn = {}                 -- the game's functions
+sw_tried = false
+sw_off = ""                -- why the mod is off (English, for the log)
+sw_told = false
+sw_step = ""               -- what is being done: still set next frame = it stopped with an error
+sw_errors = 0
+sw_has = {}                -- the screens whose functions are all there
+sw_was = undefined         -- what the screens showed on the frame before (SwShown)
+sw_seen = {}               -- turns logged on each screen
+
+SwLog = func(_text) { ModLog(SW_VERSION + " | " + _text) }
+
+-- "corean" is the Vanilla Korean Translation Revision mod's language.
+SwT = func(_en, _ko, _zh, _zht) {
+    let _l = LanguageGetCurrent()
+    if ( (_l == "korean") or (_l == "corean") ) { return _ko }
+    if ( _l == "chinese_simplified" ) { return _zh }
+    if ( _l == "chinese_traditional" ) { return _zht }
+    return _en
+}
+
+SwStop = func(_why) {
+    sw_off = _why
+    SwLog("off: " + _why)
+    return false
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The game's functions
+-- ---------------------------------------------------------------------------------------------
+
+SwOwner = func(_registry) {
+    if ( !IsStruct(_registry) ) { return undefined }
+    let _names = StructGetNames(_registry)
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        let _entry = StructGet(_registry, _names[_i])
+        _i += 1
+        if ( !IsStruct(_entry) ) { continue }
+        let _events = StructGet(_entry, "event_functions")
+        if ( !IsStruct(_events) ) { continue }
+        if ( StructGet(_events, "enter_hub") == SwEnter ) { return _entry }
+    }
+    return undefined
+}
+
+SwSetup = func() {
+    if ( sw_tried ) { return sw_off == "" }
+    sw_tried = true
+    -- stays so if something throws below
+    sw_off = "the game's functions could not be read"
+    if ( !StructExists(-(5), "Mods_Data") ) { return SwStop("the game's mod registry was not found") }
+    if ( !StructExists(-(5), "__katspeak_get_gml_interface") ) { return SwStop("the game's GML interface was not found") }
+    -- ScriptGet reads the current context's scripts: point it at the globals for a moment. The game
+    -- puts the context back when this callback returns.
+    StructSet(-(5), "__Mods_Context_Current", { scripts : -(5), mod_id : SW_ID, mod_name : SW_NAME })
+    let _registry = ScriptGet("Mods_Data")
+    let _factory = ScriptGet("__katspeak_get_gml_interface")
+    let _owner = SwOwner(_registry)
+    if ( _owner == undefined ) { return SwStop("this mod's entry in the mod registry was not found") }
+    StructSet(-(5), "__Mods_Context_Current", _owner)
+    -- the factory reads two globals this build may not define
+    let _had3 = StructExists(-(5), "is_vec3")
+    let _had4 = StructExists(-(5), "is_vec4")
+    if ( !_had3 ) { StructSet(-(5), "is_vec3", 0) }
+    if ( !_had4 ) { StructSet(-(5), "is_vec4", 0) }
+    let _api = undefined
+    if ( _factory != undefined ) { _api = _factory() }
+    if ( !_had3 ) { StructRemove(-(5), "is_vec3") }
+    if ( !_had4 ) { StructRemove(-(5), "is_vec4") }
+    if ( !IsStruct(_api) ) { return SwStop("the GML interface could not be made") }
+    let _needs = ["variable_global_get", "variable_global_set", "asset_get_index", "method", "is_method",
+                  "mouse_wheel_up", "mouse_wheel_down"]
+    let _i = 0
+    while ( _i < ArrayLength(_needs) ) {
+        if ( StructGet(_api, _needs[_i]) == undefined ) { return SwStop("the GML interface lacks " + _needs[_i]) }
+        _i += 1
+    }
+    let _parts = StructGetNames(SW_NEEDS)
+    let _k = 0
+    while ( _k < ArrayLength(_parts) ) {
+        let _part = _parts[_k]
+        let _fns = StructGet(SW_NEEDS, _part)
+        let _all = true
+        _i = 0
+        while ( _i < ArrayLength(_fns) ) {
+            -- functions are kept as globals; else through the asset index
+            let _f = _api.variable_global_get(_fns[_i])
+            if ( !_api.is_method(_f) ) {
+                _f = undefined
+                let _at = _api.asset_get_index("gml_Script_" + _fns[_i])
+                if ( _at >= 0 ) { _f = _api.method(-(5), _at) }
+            }
+            if ( _f == undefined ) {
+                SwLog(_part + ": the game's function " + _fns[_i] + " was not found")
+                _all = false
+            } else {
+                StructSet(sw_fn, _fns[_i], _f)
+            }
+            _i += 1
+        }
+        StructSet(sw_has, _part, _all)
+        _k += 1
+    }
+    if ( !StructGet(sw_has, "common") ) { return SwStop("the game's screens could not be read") }
+    sw_api = _api
+    sw_off = ""
+    SwLog("ready")
+    return true
+}
+
+SwCall = func(_name) {
+    let _f = StructGet(sw_fn, _name)
+    return _f()
+}
+SwCall1 = func(_name, _a) {
+    let _f = StructGet(sw_fn, _name)
+    return _f(_a)
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The screens. _d is 1 for the wheel down (the next one), -1 for up
+-- ---------------------------------------------------------------------------------------------
+
+SwIn = func(_r, _x, _y) {
+    return (_x >= _r[0]) and (_x < _r[2]) and (_y >= _r[1]) and (_y < _r[3])
+}
+
+-- ---- what is on the screen
+
+SwShownEl = func(_el) {
+    if ( !IsStruct(_el) ) { return false }
+    if ( StructGet(_el, "__destroyed") == true ) { return false }
+    return IsNumber(StructGet(_el, "__worldLeft")) and IsNumber(StructGet(_el, "__worldBottom"))
+}
+
+SwFind = func(_layer, _name) {
+    let _root = SwCall1("uiLayerGetRoot", _layer)
+    if ( !IsStruct(_root) ) { return undefined }
+    let _find = StructGet(sw_fn, "uiFindRelaxed")
+    let _el = _find(_root, _name, true)
+    if ( SwShownEl(_el) ) { return _el }
+    return undefined
+}
+
+SwBox = func(_el) {
+    return [StructGet(_el, "__worldLeft"), StructGet(_el, "__worldTop"), StructGet(_el, "__worldRight"), StructGet(_el, "__worldBottom")]
+}
+
+-- the box round all of them; undefined for none
+SwAround = func(_els) {
+    let _r = undefined
+    let _i = 0
+    while ( _i < ArrayLength(_els) ) {
+        let _b = SwBox(_els[_i])
+        if ( _r == undefined ) {
+            _r = _b
+        } else {
+            _r = [Min(_r[0], _b[0]), Min(_r[1], _b[1]), Max(_r[2], _b[2]), Max(_r[3], _b[3])]
+        }
+        _i += 1
+    }
+    return _r
+}
+
+-- The elements of the inventory screen with this field set (toggle buttons all have a kitTab, false on most): the tabs are on the frame, itself on the root.
+-- Items in the grids are deeper and not looked at.
+SwWith = func(_field) {
+    let _out = []
+    let _root = SwCall1("uiLayerGetRoot", "inventory layer")
+    if ( !IsStruct(_root) ) { return _out }
+    let _look = [_root]
+    let _kids = StructGet(_root, "__children")
+    let _i = 0
+    if ( IsArray(_kids) ) {
+        while ( _i < ArrayLength(_kids) ) {
+            ArrayPush(_look, _kids[_i])
+            _i += 1
+        }
+    }
+    _i = 0
+    while ( _i < ArrayLength(_look) ) {
+        if ( IsStruct(_look[_i]) ) {
+            _kids = StructGet(_look[_i], "__children")
+            if ( IsArray(_kids) ) {
+                let _k = 0
+                while ( _k < ArrayLength(_kids) ) {
+                    if ( SwShownEl(_kids[_k]) ) {
+                        let _v = StructGet(_kids[_k], _field)
+                        if ( (_v != undefined) and ((_field != "kitTab") or (_v == true)) ) { ArrayPush(_out, _kids[_k]) }
+                    }
+                    _k += 1
+                }
+            }
+        }
+        _i += 1
+    }
+    return _out
+}
+
+-- the elements named _name + 0, 1, 2 ...
+SwRow = func(_layer, _name) {
+    let _out = []
+    let _i = 0
+    while ( _i < 100 ) {
+        let _el = SwFind(_layer, _name + String(_i))
+        if ( _el == undefined ) { return _out }
+        ArrayPush(_out, _el)
+        _i += 1
+    }
+    return _out
+}
+
+-- What each screen shows. The recipe page is last: the game turns it on the wheel itself.
+SwShown = func(_data) {
+    return [StructGet(_data, "stash_page"), StructGet(_data, "trader_page"), StructGet(_data, "crafting_mode"),
+            sw_api.variable_global_get("pda_tab_ix"), sw_api.variable_global_get("pda_half_ix"), StructGet(_data, "crafting_page")]
+}
+
+SwTurned = func(_screen, _to) {
+    if ( StructGet(sw_has, "sound") and (_screen != "pda") ) { SwCall1("ux_ui_sound", "click") }
+    let _n = StructGet(sw_seen, _screen)
+    if ( _n == undefined ) { _n = 0 }
+    if ( _n < SW_PROBE ) {
+        StructSet(sw_seen, _screen, _n + 1)
+        SwLog("probe: " + _screen + " -> " + String(_to))
+    }
+    return undefined
+}
+
+-- ---- the screens
+
+SwStash = func(_d, _x, _y, _data) {
+    let _at = StructGet(_data, "stash_page")
+    if ( !IsNumber(_at) ) { return undefined }
+    let _grid = SwFind("inventory layer", "other inventory")
+    if ( _grid == undefined ) { return undefined }
+    let _tabs = SwWith("kitTab")
+    let _over = SwIn(SwBox(_grid), _x, _y)
+    let _count = SW_STASH_TABS
+    if ( ArrayLength(_tabs) > 0 ) {
+        if ( SwIn(SwAround(_tabs), _x, _y) ) { _over = true }
+        _count = 0
+        let _i = 0
+        while ( _i < ArrayLength(_tabs) ) {
+            let _index = StructGet(_tabs[_i], "index")
+            if ( IsNumber(_index) ) { _count = Max(_count, _index + 1) }
+            _i += 1
+        }
+    }
+    if ( !_over ) { return undefined }
+    let _to = _at + _d
+    if ( (_to < 0) or (_to >= Min(StashPageCount(), _count)) ) { return undefined }
+    SwCall1("ui_stash_populate", _to)
+    return SwTurned("stash", _to + 1)
+}
+
+-- _page_was: the recipe page before the game's own turn this frame
+SwBench = func(_d, _x, _y, _data, _page_was) {
+    let _cats = SwRow("crafting layer", "craft cat ")
+    if ( ArrayLength(_cats) == 0 ) { return undefined }
+    let _over = false
+    let _grid = SwFind("crafting layer", "craft inventory")
+    if ( _grid != undefined ) { _over = SwIn(SwBox(_grid), _x, _y) }
+    if ( !_over ) {
+        if ( !SwIn(SwAround(_cats), _x, _y) ) { return undefined }
+    }
+    if ( _over ) {
+        -- the game has turned the page already, if there was one to turn to
+        let _p = _page_was
+        if ( !IsNumber(_p) ) { _p = 0 }
+        if ( (_d > 0) and (_p + 1 < SwCall("ux_bench_pages")) ) { return undefined }
+        if ( (_d < 0) and (_p > 0) ) { return undefined }
+    }
+    let _mode = StructGet(_data, "crafting_mode")
+    let _i = 0
+    let _at = -1
+    while ( _i < ArrayLength(_cats) ) {
+        if ( StructGet(_cats[_i], "mode") == _mode ) { _at = _i }
+        _i += 1
+    }
+    if ( _at < 0 ) { return undefined }
+    let _to = _at + _d
+    if ( (_to < 0) or (_to >= ArrayLength(_cats)) ) { return undefined }
+    let _next = StructGet(_cats[_to], "mode")
+    if ( _next == undefined ) { return undefined }
+    SwCall1("ux_bench_open_mode", _next)
+    if ( _over and (_d < 0) ) {
+        -- back into a long category from below: its last page
+        let _last = SwCall("ux_bench_pages") - 1
+        if ( _last > 0 ) { SwCall1("ux_bench_turn_page", _last) }
+    }
+    return SwTurned("workbench", _next)
+}
+
+SwTrader = func(_d, _x, _y, _data) {
+    let _tabs = SwWith("page_index")
+    if ( ArrayLength(_tabs) == 0 ) { return undefined }
+    if ( !SwIn(SwAround(_tabs), _x, _y) ) { return undefined }
+    let _at = sw_api.variable_global_get("Ui_TraderPage_Selected")
+    if ( !IsNumber(_at) ) { return undefined }
+    -- the nearest tab that way with something on it (a dim tab has nothing)
+    let _best = undefined
+    let _best_index = 0
+    let _i = 0
+    while ( _i < ArrayLength(_tabs) ) {
+        let _index = StructGet(_tabs[_i], "page_index")
+        if ( IsNumber(_index) and (StructGet(_tabs[_i], "alias") != undefined) and (StructGet(_tabs[_i], "kitDim") != true) ) {
+            if ( (_index - _at) * _d > 0 ) {
+                let _nearer = true
+                if ( _best != undefined ) { _nearer = (_best_index - _index) * _d > 0 }
+                if ( _nearer ) {
+                    _best = _tabs[_i]
+                    _best_index = _index
+                }
+            }
+        }
+        _i += 1
+    }
+    if ( _best == undefined ) { return undefined }
+    let _alias = StructGet(_best, "alias")
+    let _show = StructGet(sw_fn, "ui_trader_populate")
+    _show(StructGet(_data, "trader_target"), _alias)
+    sw_api.variable_global_set("Ui_TraderPage_Selected", _best_index)
+    return SwTurned("trader", _alias)
+}
+
+SwPda = func(_d, _x, _y) {
+    let _r = SwAround(SwRow("pda layer", "pda tab "))
+    if ( _r == undefined ) { return undefined }
+    -- the keys with the Q and E caps beside them, and the title line above the page
+    if ( !SwIn([_r[0] - 76, _r[1], _r[2] + 76, _r[3]], _x, _y) ) {
+        if ( !SwIn([_r[0] - 68, _r[1] - 720, _r[2] + 84, _r[1] - 648], _x, _y) ) { return undefined }
+    }
+    if ( SwCall1("pda_tab_step", _d) ) { return SwTurned("pda", _d) }
+    return undefined
+}
+
+SwWheel = func(_d, _data, _page_was) {
+    if ( MouseCheckButton(mb_left) or MouseCheckButton(mb_right) ) { return undefined }
+    if ( ItemDragGet() != undefined ) { return undefined }
+    -- another mod's panel under the pointer, or its window holding the input
+    if ( SwCall("mods_api5_ui_mouse_over") ) { return undefined }
+    let _ui = sw_api.variable_global_get("mods_api5_ui_state")
+    if ( IsStruct(_ui) ) {
+        let _locks = StructGet(_ui, "lock_count")
+        if ( IsNumber(_locks) ) {
+            if ( _locks > 0 ) { return undefined }
+        }
+    }
+    -- the pointer in the screens' own measure, whatever the window's scaling
+    let _x = undefined
+    let _y = undefined
+    let _onion = StructGet(SwCall("__uiGlobal"), "__defaultOnion")
+    if ( IsStruct(_onion) ) {
+        _x = StructGet(_onion, "__inputX")
+        _y = StructGet(_onion, "__inputY")
+    }
+    if ( !(IsNumber(_x) and IsNumber(_y)) ) { return undefined }
+    -- the top layer that takes input: a menu or a question over the screen makes this false
+    if ( SwCall1("ux_layer_live", "inventory layer") ) {
+        if ( StashIsOpen() ) {
+            if ( StructGet(sw_has, "stash") ) { SwStash(_d, _x, _y, _data) }
+            return undefined
+        }
+        if ( StructGet(sw_has, "trader") ) {
+            if ( SwCall("ui_trader_is_open") ) { SwTrader(_d, _x, _y, _data) }
+        }
+        return undefined
+    }
+    if ( SwCall1("ux_layer_live", "crafting layer") ) {
+        if ( StructGet(sw_has, "workbench") ) { SwBench(_d, _x, _y, _data, _page_was) }
+        return undefined
+    }
+    if ( StructGet(sw_has, "pda") ) {
+        if ( SwCall("pda_input_live") ) { SwPda(_d, _x, _y) }
+    }
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Events
+-- ---------------------------------------------------------------------------------------------
+
+SwEnter = func() {
+    SwSetup()
+    if ( (sw_off != "") and (sw_told == false) ) {
+        sw_told = true
+        CoopNotice(SwT("Scroll Everything is off. See mod_logs/scroll_everything.log.",
+            "Scroll Everything이 꺼져 있습니다. mod_logs/scroll_everything.log를 확인하세요.",
+            "Scroll Everything已关闭。详情见mod_logs/scroll_everything.log。",
+            "Scroll Everything 已關閉。詳情請見 mod_logs/scroll_everything.log。"), 4)
+    }
+    return undefined
+}
+
+EventAssignFunction("enter_hub", SwEnter)
+EventAssignFunction("enter_raid", SwEnter)
+
+EventAssignFunction("draw_gui", func() {
+    if ( sw_api == undefined ) { return undefined }
+    if ( sw_off != "" ) { return undefined }
+    if ( sw_step != "" ) {
+        -- the last turn threw: the game has reported it
+        SwLog("a turn stopped with an error: " + sw_step)
+        sw_step = ""
+        sw_errors += 1
+        if ( sw_errors >= SW_MAX_ERRORS ) {
+            SwStop("too many errors")
+            return undefined
+        }
+    }
+    let _data = SwCall("uiGetData")
+    let _was = sw_was
+    sw_was = SwShown(_data)
+    let _d = 0
+    if ( sw_api.mouse_wheel_down() ) { _d = 1 }
+    if ( sw_api.mouse_wheel_up() ) { _d = -1 }
+    if ( (_d == 0) or (_was == undefined) ) { return undefined }
+    -- something was opened, or turned by another mod's own wheel, on this very frame: enough for one notch
+    let _i = 0
+    while ( _i < ArrayLength(_was) - 1 ) {
+        if ( _was[_i] != sw_was[_i] ) { return undefined }
+        _i += 1
+    }
+    sw_step = "wheel " + String(_d)
+    SwWheel(_d, _data, _was[ArrayLength(_was) - 1])
+    sw_step = ""
+    -- a turn made here is not the game's: the next notch starts from it
+    sw_was = SwShown(_data)
+    return undefined
+})
+
+SwLog("loaded")

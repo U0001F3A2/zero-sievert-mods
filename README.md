@@ -9,10 +9,11 @@ Source code of my ZERO Sievert mods (Mod API 5). To play with them, subscribe on
 | [Quick Stack](https://steamcommunity.com/sharedfiles/filedetails/?id=3861075056) | Put your bag's loot into the stash with one key | [zs-quickstack](zs-quickstack) |
 | [Shared Stash (Co-op)](https://steamcommunity.com/sharedfiles/filedetails/?id=3859330434) | One stash for the whole squad | [zs-shared-stash](zs-shared-stash) |
 | [Trade From Stash](https://steamcommunity.com/sharedfiles/filedetails/?id=3861768791) | Sell straight from your stash | [zs-trade-stash](zs-trade-stash) |
+| [Scroll Everything](https://steamcommunity.com/sharedfiles/filedetails/?id=3864599854) | Turn stash pages, workbench, trader and PDA tabs with the mouse wheel | [zs-scroll](zs-scroll) |
 | [Basement Slots (No Patch)](https://steamcommunity.com/sharedfiles/filedetails/?id=3859430005) | 8 more base module slots | [zs-hideout-basement](zs-hideout-basement) |
-| [Both Factions (No Patch)](https://steamcommunity.com/sharedfiles/filedetails/?id=3863133603) | Join both factions in one save | [zs-both-factions](zs-both-factions) |
+| [Both Factions (No Patch)](https://steamcommunity.com/sharedfiles/filedetails/?id=3863133603) | Join both factions in one save, and the Left Behind with ZS+ | [zs-both-factions](zs-both-factions) |
 
-The mods show Korean (also with the Vanilla Korean Translation Revision mod), Simplified Chinese or English, following
+The mods show Korean (also with the Vanilla Korean Translation Revision mod), Simplified Chinese, Traditional Chinese or English, following
 the game's language setting.
 
 The code here can be newer than the Workshop version. Shared Stash 1.4.0 is not released yet.

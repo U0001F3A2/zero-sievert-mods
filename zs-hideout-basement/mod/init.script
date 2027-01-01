@@ -20,7 +20,7 @@
 -- have been grown and read back.
 
 bs_name = "Basement Slots (No Patch)"   -- must match meta.ini name (the game's mod registry key)
-bs_version = "v0.1.3"
+bs_version = "v0.1.4"
 bs_id = "basement_slots_np"             -- must match meta.ini id (ModLog writes mod_logs/<id>.log)
 
 bs_base_count = 7    -- the game's slots: 0..6
@@ -78,18 +78,20 @@ bs_log = func(_text) {
     ShowDebugMessage("[Basement Slots] " + _text)
 }
 
--- The game's language: "ko", "zh" or "en". "corean" is the Vanilla Korean Translation Revision mod's.
+-- The game's language: "ko", "zh", "zht" or "en". "corean" is the Vanilla Korean Translation Revision mod's.
 bs_lang = func() {
     let _l = LanguageGetCurrent()
     if (_l == "korean") or (_l == "corean") { return "ko" }
     if _l == "chinese_simplified" { return "zh" }
+    if _l == "chinese_traditional" { return "zht" }
     return "en"
 }
 
-bs_t = func(_en, _ko, _zh) {
+bs_t = func(_en, _ko, _zh, _zht) {
     let _l = bs_lang()
     if _l == "ko" { return _ko }
     if _l == "zh" { return _zh }
+    if _l == "zht" { return _zht }
     return _en
 }
 
@@ -557,8 +559,8 @@ bs_go_up = func(_id, _player) {
 
 -- The [F] rows. Adding one again changes its label.
 bs_prompts = func() {
-    InteractableAdd("bs_down", bs_down_x, bs_down_y, bs_hatch_radius, bs_t("Climb down to the basement", "지하실로 내려가기", "下到地下室"), bs_go_down)
-    InteractableAdd("bs_up", bs_up_x, bs_up_y, bs_hatch_radius, bs_t("Climb up to the bunker", "벙커로 올라가기", "返回地堡"), bs_go_up)
+    InteractableAdd("bs_down", bs_down_x, bs_down_y, bs_hatch_radius, bs_t("Climb down to the basement", "지하실로 내려가기", "下到地下室", "往下爬到地下室"), bs_go_down)
+    InteractableAdd("bs_up", bs_up_x, bs_up_y, bs_hatch_radius, bs_t("Climb up to the bunker", "벙커로 올라가기", "返回地堡", "往上爬回掩體"), bs_go_up)
 }
 
 bs_hatches = func(_visuals) {

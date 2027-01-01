@@ -800,6 +800,11 @@ class Machine:
                     vis = v
             return float(vis)
 
+        def b_InventoryItemCount(env, i):
+            # the bag's share of the count above; it lags as much as that one does
+            stash = sum(item_units(l) for p in m.stash for l in p if l["item"] == i)
+            return max(0.0, b_InventoryAndStashItemCount(env, i) - stash)
+
         def b_LootTake(env, loot):
             if not m.inv_open:
                 return False
@@ -1109,6 +1114,7 @@ class Machine:
             "ItemGetSprite": b_ItemGetSprite,
             "ItemGetTracked": b_ItemGetTracked,
             "InventoryAndStashItemCount": b_InventoryAndStashItemCount,
+            "InventoryItemCount": b_InventoryItemCount,
             "LootTake": b_LootTake,
             "InventoryAdd": b_InventoryAdd,
             "PlayerAddModifier": lambda env, i, s, v: True,

@@ -29,7 +29,7 @@
 
 TF_NAME = "Trade From Stash"
 TF_ID = "trade_from_stash"
-TF_VERSION = "v0.1.2"
+TF_VERSION = "v0.1.3"
 TF_MARK = "trade_from_stash_tab"
 TF_TRIAL = -1              -- the mark of a copy made only to try whether items can be shown
 TF_HOME = "trade_from_stash_home"   -- where in the tab an item was
@@ -67,23 +67,25 @@ tf_try = undefined         -- the copy TfProbe put on the screen
 
 TfLog = func(_text) { ModLog(TF_VERSION + " | " + _text) }
 
--- The game's language: "ko", "zh" or "en". "corean" is the Vanilla Korean Translation Revision mod's.
+-- The game's language: "ko", "zh", "zht" or "en". "corean" is the Vanilla Korean Translation Revision mod's.
 TfLang = func() {
     let _l = LanguageGetCurrent()
     if ( (_l == "korean") or (_l == "corean") ) { return "ko" }
     if ( _l == "chinese_simplified" ) { return "zh" }
+    if ( _l == "chinese_traditional" ) { return "zht" }
     return "en"
 }
-TfT = func(_en, _ko, _zh) {
+TfT = func(_en, _ko, _zh, _zht) {
     let _l = TfLang()
     if ( _l == "ko" ) { return _ko }
     if ( _l == "zh" ) { return _zh }
+    if ( _l == "zht" ) { return _zht }
     return _en
 }
 
-TfSay = func(_en, _ko, _zh) {
+TfSay = func(_en, _ko, _zh, _zht) {
     TfLog(_en)
-    CoopNotice(TfT(_en, _ko, _zh), 4)
+    CoopNotice(TfT(_en, _ko, _zh, _zht), 4)
     return undefined
 }
 
@@ -508,7 +510,7 @@ TfFail = func(_what) {
         StructSet(_away, "broken", true)
         FileDataWrite("away", _away)
     }
-    TfSay("Trade From Stash stopped. Your bag and stash are as last saved.", "Trade From Stash가 중단됐습니다. 가방과 보관함은 마지막으로 저장된 상태입니다.", "Trade From Stash 已停止。背包和库存保持上次保存时的状态。")
+    TfSay("Trade From Stash stopped. Your bag and stash are as last saved.", "Trade From Stash가 중단됐습니다. 가방과 보관함은 마지막으로 저장된 상태입니다.", "Trade From Stash 已停止。背包和库存保持上次保存时的状态。", "Trade From Stash 已停止。背包與儲藏維持上次存檔時的狀態。")
     if ( InventoryIsOpen() ) { TfCall0("ui_inventory_close_all") }
     return undefined
 }
@@ -527,7 +529,7 @@ TfCanChange = func() {
         return false
     }
     if ( (_sell + _buy) > 0 ) {
-        TfSay("Finish the deal or clear both tables first.", "먼저 거래를 끝내거나 양쪽 거래 칸을 비우세요.", "请先完成交易，或清空买卖两侧的物品。")
+        TfSay("Finish the deal or clear both tables first.", "먼저 거래를 끝내거나 양쪽 거래 칸을 비우세요.", "请先完成交易，或清空买卖两侧的物品。", "請先完成交易，或清空買賣兩側的物品。")
         return false
     }
     return true
@@ -611,7 +613,7 @@ TfShowTab = func(_page) {
             -- nothing to carry the mark that tells a shown tab from the bag in the save
             tf_bag = []
             tf_step = ""
-            TfSay("Equip something first: with no gear at all your stash can't be shown here safely.", "먼저 장비를 하나 이상 착용하세요. 장비가 없으면 여기서 보관함을 안전하게 열 수 없습니다.", "请先装备至少一件物品。没有任何装备时，无法在此安全显示库存。")
+            TfSay("Equip something first: with no gear at all your stash can't be shown here safely.", "먼저 장비를 하나 이상 착용하세요. 장비가 없으면 여기서 보관함을 안전하게 열 수 없습니다.", "请先装备至少一件物品。没有任何装备时，无法在此安全显示库存。", "請先裝備至少一件物品。身上沒有任何裝備時，無法在此安全顯示儲藏。")
             return undefined
         }
         TfUnmark(tf_gear)
@@ -782,7 +784,7 @@ EventAssignFunction("mod_unload", func() {
 
 EventAssignFunction("item_action", func(_loot, _action) {
     if ( (_action != "Collect") or (tf_page == undefined) ) { return undefined }
-    TfSay("Collect works with your bag or at the stash, not while a tab is shown here.", "보관함 페이지를 보는 동안에는 '수거'를 쓸 수 없습니다. 가방으로 돌아가거나 보관함에서 사용하세요.", "显示库存页时无法使用“领取”。请切回背包，或打开库存后使用。")
+    TfSay("Collect works with your bag or at the stash, not while a tab is shown here.", "보관함 페이지를 보는 동안에는 '수거'를 쓸 수 없습니다. 가방으로 돌아가거나 보관함에서 사용하세요.", "显示库存页时无法使用“领取”。请切回背包，或打开库存后使用。", "顯示儲藏頁面時無法使用「收取」。請切回背包，或打開儲藏箱後再使用。")
     return undefined
 })
 
@@ -845,11 +847,13 @@ EventAssignFunction("draw_gui", func() {
             -- the technical reasons are for the log: only English shows them
             let _ko = "Trade From Stash가 꺼졌습니다. 필요한 게임 기능을 찾지 못했습니다."
             let _zh = "Trade From Stash 已关闭。未找到所需的游戏功能。"
+            let _zht = "Trade From Stash 已關閉。找不到所需的遊戲功能。"
             if ( tf_rival ) {
                 _ko = "Sell from Stash가 켜져 있어 Trade From Stash가 꺼졌습니다. 둘 중 하나만 사용하세요."
                 _zh = "Trade From Stash 已关闭。Sell from Stash 也已启用，请只使用其中一个。"
+                _zht = "Trade From Stash 已關閉。Sell from Stash 也已啟用，請只使用其中一個。"
             }
-            TfSay("Trade From Stash is off: " + tf_off + ".", _ko, _zh)
+            TfSay("Trade From Stash is off: " + tf_off + ".", _ko, _zh, _zht)
         }
         return undefined
     }
@@ -876,7 +880,7 @@ EventAssignFunction("draw_gui", func() {
     let _mx = MouseGuiX()
     let _my = MouseGuiY()
     let _pick = undefined
-    if ( TfButton(0, TfT("Bag", "가방", "背包"), _mx, _my, tf_page == undefined) ) { _pick = -1 }
+    if ( TfButton(0, TfT("Bag", "가방", "背包", "背包"), _mx, _my, tf_page == undefined) ) { _pick = -1 }
     let _i = 0
     while ( _i < StashPageCount() ) {
         if ( TfButton(_i + 1, String(_i + 1), _mx, _my, tf_page == _i) ) { _pick = _i }
