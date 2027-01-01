@@ -1,0 +1,30 @@
+// The Scrap all button under what is in an open body or crate, where the stash has Store all. The mod (init.script)
+// sets fs_all_label and fs_all_ready and takes fs_all_click.
+build UiToggleButton {
+	identifier = "field scrap all"
+	font = "font_munro_24"
+	translateLabel = false
+	label = data.fs_all_label
+	xy = [1188 + (MenuTextWidth(data.fs_all_label, "font_munro_24") + 48) / 2, 956]
+	kitStyle = "dark"
+	backgroundAlpha = 1
+
+	captureClick = "action"
+
+	step = fn {
+		label = data.fs_all_label
+		xy = [1188 + (MenuTextWidth(data.fs_all_label, "font_munro_24") + 48) / 2, 956]
+		if (data.fs_all_ready == true) {
+			alpha = 1
+			backgroundAlpha = 1
+		} else {
+			alpha = 0.4
+			backgroundAlpha = 0.4
+		}
+	}
+
+	click = fn {
+		CallInherited()
+		data.fs_all_click = true
+	}
+}

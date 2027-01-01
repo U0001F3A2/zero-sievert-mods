@@ -1,0 +1,21 @@
+// The bag's sort key, as on the game's own inventory screen (inventory_player.ui). Scroll Everything builds it into an
+// open body or crate, which has none.
+build UiSpriteButton {
+	identifier = "sort button"
+	sprite = "s_hud_button_sort"
+	ltrb = [604, 160, 644, 200]
+	kit = true
+
+	hoverImage = 1
+	hoverColor = c_white
+	heldImage = 1
+	heldColor = c_white
+
+	captureClick = "action"
+
+	click = fn {
+		CallInherited()
+		data.context_menu_anchor = [drawLeft, drawTop, drawRight, drawBottom]
+		OnionLayerAddTop("ZS_vanilla/ui/dropdown_inventory_sort_player.ui","sort menu")
+	}
+}

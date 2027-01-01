@@ -1,0 +1,940 @@
+-- Hideout Auto Collect: the daily scrap of the base modules goes into the stash by itself.
+if ( ModApiGetVersion() < 5 ) {
+    ShowMessage("Hideout Auto Collect needs a newer version of the game (Mod API 5).")
+    return undefined
+}
+
+-- How it works. Each producing module has one output a day, and the game keeps a "taken" flag for it. [F] makes a
+-- crate with that day's items at your feet and sets the flag. This mod lets the game make the same crate, hidden, so
+-- the amounts and what other mods add are the game's own, and moves its items:
+--   crate -> the module's own store (in this save) -> stash
+-- The store is as big as the crate, 8 x 11. Normally it is empty again within a second. When the stash is full, items
+-- stay in it, join the stacks there and move on once there is room. What doesn't fit in the store either is lost.
+-- Days away: the flag is only a yes or no, so the game has one output ready however many mornings (07:00) passed. With
+-- the option "Missed days" the other mornings are counted from the game's clock and owed, and each gives one more crate.
+-- Stash tabs are changed in place, never through StashSetPage, which cuts filled containers to one stack.
+
+AC_VERSION = "v0.1.0"
+AC_ID = "hideout_auto_collect"      -- must match meta.ini
+AC_NAME = "Hideout Auto Collect"    -- must match meta.ini
+AC_COLS = 8
+AC_ROWS = 11
+AC_CELL = 16
+AC_BOX_MAX = 99999
+AC_SETTLE = 10          -- frames after the inventory closed or the hideout loaded
+AC_LOOK = 30            -- frames between two looks at the modules
+AC_RETRY = 600          -- frames between two tries while items wait in a store
+AC_CRATE_WAIT = 180     -- frames a crate may take to get its items
+AC_OWED_MAX = 7         -- missed days a module can be owed
+AC_AWAY = -2000         -- where the crate is made: out of reach, or the game offers the hidden crate to [F]
+AC_BUDGET = 250         -- stash rows looked at per frame
+
+ac_game = undefined     -- the game's own functions (AcBridge), undefined while they can't be had
+ac_api = undefined
+ac_asked = false
+ac_parent = -1          -- obj_base_parent
+ac_player = -1          -- obj_player
+ac_light = -1           -- obj_light_controller, which has the clock
+ac_days = false         -- the clock can be read
+ac_guest = false        -- was in someone else's raid since the last look
+ac_button = ""          -- the option button's text now
+ac_closed = 0
+ac_look = 0
+ac_retry = 0
+ac_crate = undefined    -- the crate being made: { id, inst, items, wait }
+ac_fresh = false        -- new items came in since the last move
+ac_job = undefined      -- the move in progress
+ac_units = 0            -- moved and lost in a move that was interrupted, for the notice
+ac_lost = 0
+ac_skip = {}            -- modules given up on until the next hideout visit
+ac_holds = {}           -- container id -> what it holds ("" when it can't be told)
+
+AcLog = func(_text) { ModLog(AC_VERSION + " | " + _text) }
+
+-- "corean" is the Vanilla Korean Translation Revision mod's language.
+AcT = func(_en, _ko, _zh, _zht) {
+    let _l = LanguageGetCurrent()
+    if ( (_l == "korean") or (_l == "corean") ) { return _ko }
+    if ( _l == "chinese_simplified" ) { return _zh }
+    if ( _l == "chinese_traditional" ) { return _zht }
+    return _en
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The game's functions, through its undocumented GML interface (as in Quick Stack)
+-- ---------------------------------------------------------------------------------------------
+
+AC_API = ["variable_global_get", "asset_get_index", "method", "is_method", "instance_number", "instance_find",
+          "instance_exists", "instance_create_depth", "instance_destroy", "variable_instance_get", "variable_instance_set"]
+AC_FNS = ["db_read_ext", "db_open", "db_write", "db_close", "db_section_delete", "db_force_save_soft",
+          "item_container_get_item_id", "base_output_taken", "base_output_take", "base_module_daily_chest"]
+AC_DAY_FNS = ["time_local_clock", "coop_local_settings_ready"]      -- for "Missed days" only
+
+AcOwner = func(_registry) {
+    if ( !IsStruct(_registry) ) { return undefined }
+    let _names = StructGetNames(_registry)
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        let _entry = StructGet(_registry, _names[_i])
+        _i += 1
+        if ( !IsStruct(_entry) ) { continue }
+        let _events = StructGet(_entry, "event_functions")
+        if ( !IsStruct(_events) ) { continue }
+        if ( (StructGet(_events, "enter_hub") == AcEnterHub) and (StructGet(_entry, "enabled") != false) ) { return _entry }
+    }
+    return undefined
+}
+
+AcInterface = func() {
+    if ( !StructExists(-(5), "Mods_Data") ) { return undefined }
+    if ( !StructExists(-(5), "__katspeak_get_gml_interface") ) { return undefined }
+    -- ScriptGet reads the current context's scripts: point it at the globals for a moment. The
+    -- game puts the context back when this callback returns.
+    StructSet(-(5), "__Mods_Context_Current", { scripts : -(5), mod_id : AC_ID, mod_name : AC_NAME })
+    let _registry = ScriptGet("Mods_Data")
+    let _factory = ScriptGet("__katspeak_get_gml_interface")
+    let _owner = AcOwner(_registry)
+    if ( _owner == undefined ) { return undefined }
+    StructSet(-(5), "__Mods_Context_Current", _owner)
+    -- The factory reads two globals this build may not define.
+    let _had3 = StructExists(-(5), "is_vec3")
+    let _had4 = StructExists(-(5), "is_vec4")
+    if ( !_had3 ) { StructSet(-(5), "is_vec3", 0) }
+    if ( !_had4 ) { StructSet(-(5), "is_vec4", 0) }
+    let _api = undefined
+    if ( _factory != undefined ) { _api = _factory() }
+    if ( !_had3 ) { StructRemove(-(5), "is_vec3") }
+    if ( !_had4 ) { StructRemove(-(5), "is_vec4") }
+    if ( !IsStruct(_api) ) { return undefined }
+    let _i = 0
+    while ( _i < ArrayLength(AC_API) ) {
+        if ( StructGet(_api, AC_API[_i]) == undefined ) { return undefined }
+        _i += 1
+    }
+    return _api
+}
+
+-- Puts the functions in _out. Returns the name of one that is missing, or "".
+AcFind = func(_names, _out) {
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        -- Functions are kept as globals; else through the asset index.
+        let _f = ac_api.variable_global_get(_names[_i])
+        if ( !ac_api.is_method(_f) ) {
+            let _at = ac_api.asset_get_index("gml_Script_" + _names[_i])
+            if ( _at < 0 ) { return _names[_i] }
+            _f = ac_api.method(-(5), _at)
+        }
+        StructSet(_out, _names[_i], _f)
+        _i += 1
+    }
+    return ""
+}
+
+AcBridge = func() {
+    if ( ac_asked ) { return ac_game != undefined }
+    ac_asked = true
+    ac_api = AcInterface()
+    if ( ac_api == undefined ) {
+        AcLog("off: the game's GML interface was not found")
+        return false
+    }
+    ac_parent = ac_api.asset_get_index("obj_base_parent")
+    ac_player = ac_api.asset_get_index("obj_player")
+    if ( (ac_parent < 0) or (ac_player < 0) ) {
+        AcLog("off: a game object was not found")
+        return false
+    }
+    let _out = {}
+    let _missing = AcFind(AC_FNS, _out)
+    if ( _missing != "" ) {
+        AcLog("off: game function not found: " + _missing)
+        return false
+    }
+    ac_light = ac_api.asset_get_index("obj_light_controller")
+    ac_days = (AcFind(AC_DAY_FNS, _out) == "") and (ac_light >= 0)
+    ac_game = _out
+    AcLog("ready, clock " + String(ac_days))
+    return true
+}
+
+AcTaken = func(_id, _slot) {
+    let _f = StructGet(ac_game, "base_output_taken")
+    return _f(_id, _slot)
+}
+
+AcTake = func(_id) {
+    let _f = StructGet(ac_game, "base_output_take")
+    _f(_id)
+    return undefined
+}
+
+AcSave = func() {
+    -- The stash and the mods' data are one file, so this saves both together.
+    let _f = StructGet(ac_game, "db_force_save_soft")
+    _f("chest")
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The stores: FileData "store" = { module number : [{ loot }, ...] }. The wrapping matters: on every load the game
+-- takes bare items of a missing mod out of the save, and gives them back only to the bag and stash. FileDataRead hands out the saved struct itself,
+-- so a change to it is in the save at once. Read it again each time: a write of any key makes a new copy.
+-- ---------------------------------------------------------------------------------------------
+
+AcStore = func() {
+    let _store = FileDataRead("store", undefined)
+    if ( IsStruct(_store) ) { return _store }
+    return {}
+}
+
+AcKept = func(_store, _key) {
+    let _list = StructGet(_store, _key)
+    if ( IsArray(_list) ) { return _list }
+    return []
+}
+
+AcCount = func(_store) {
+    let _n = 0
+    let _names = StructGetNames(_store)
+    let _i = 0
+    while ( _i < ArrayLength(_names) ) {
+        let _list = AcKept(_store, _names[_i])
+        let _k = 0
+        while ( _k < ArrayLength(_list) ) {
+            _n += _list[_k].loot.quantity
+            _k += 1
+        }
+        _i += 1
+    }
+    return _n
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The crate
+-- ---------------------------------------------------------------------------------------------
+
+-- Every built module that makes a daily crate: what the game checks before it offers [F].
+AcModules = func() {
+    let _out = []
+    let _n = ac_api.instance_number(ac_parent)
+    let _i = 0
+    while ( _i < _n ) {
+        let _inst = ac_api.instance_find(ac_parent, _i)
+        _i += 1
+        let _id = ac_api.variable_instance_get(_inst, "id_base")
+        let _level = ac_api.variable_instance_get(_inst, "lvl_now")
+        if ( !IsNumber(_id) or !IsNumber(_level) ) { continue }
+        if ( (_id < 1) or (_level < 1) ) { continue }
+        let _chest = StructGet(ac_game, "base_module_daily_chest")
+        let _object = _chest(_id)
+        if ( _object == undefined ) { continue }
+        ArrayPush(_out, { id : _id, slot : ac_api.variable_instance_get(_inst, "slot"), object : _object, extra : false })
+    }
+    return _out
+}
+
+-- The next one with an output to collect: the day's own first, then what is owed.
+AcNextModule = func(_modules) {
+    let _owed = AcOwed()
+    let _i = 0
+    while ( _i < ArrayLength(_modules) ) {
+        let _module = _modules[_i]
+        _i += 1
+        if ( StructExists(ac_skip, String(_module.id)) ) { continue }
+        if ( !AcTaken(_module.id, _module.slot) ) { return _module }
+        if ( (AcOwes(_owed, _module.id) > 0) and AcMissedOn() ) {
+            _module.extra = true
+            return _module
+        }
+    }
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Missed days: FileData "morning" = the last 07:00 seen in the hideout, as a day number, and "owed" = { module : crates }
+-- ---------------------------------------------------------------------------------------------
+
+AcOwed = func() {
+    let _owed = FileDataRead("owed", undefined)
+    if ( IsStruct(_owed) ) { return _owed }
+    return {}
+}
+
+AcOwes = func(_owed, _id) {
+    let _n = StructGet(_owed, String(_id))
+    if ( IsNumber(_n) ) { return _n }
+    return 0
+}
+
+-- The option is this player's own, kept in the game's local settings.
+AcSettings = func() {
+    if ( !ac_days ) { return false }
+    let _f = StructGet(ac_game, "coop_local_settings_ready")
+    return _f() == true
+}
+
+AcMissedOn = func() {
+    if ( !AcSettings() ) { return false }
+    let _f = StructGet(ac_game, "db_read_ext")
+    return _f("local settings", AC_ID, "missed_days", false) == true
+}
+
+-- The number of 07:00s up to now, worked out as the game does for its restock.
+AcMorning = func() {
+    if ( !ac_days or (ac_api.instance_number(ac_light) < 1) ) { return undefined }
+    let _time = ac_api.variable_instance_get(ac_api.instance_find(ac_light, 0), "game_time_played")
+    if ( !IsNumber(_time) ) { return undefined }
+    let _f = StructGet(ac_game, "time_local_clock")
+    return Floor((_f(_time) * 24 - 7 + 0.00001) / 24)
+}
+
+AcIsGuest = func() { return CoopIsActive() and !CoopIsAuthority() }
+
+AcCountDays = func(_modules) {
+    -- A guest's save gets the host's clock. Forget the morning, in the save: counting starts again in an own game.
+    if ( AcIsGuest() or ac_guest ) {
+        ac_guest = false
+        if ( FileDataRead("morning", undefined) != undefined ) { FileDataDelete("morning") }
+        if ( AcIsGuest() ) { return undefined }
+    }
+    let _now = AcMorning()
+    if ( _now == undefined ) { return undefined }
+    let _last = FileDataRead("morning", undefined)
+    if ( _last == _now ) { return undefined }
+    FileDataWrite("morning", _now)
+    -- the newest morning is the one the game itself has an output for
+    let _missed = 0
+    if ( IsNumber(_last) ) { _missed = _now - _last - 1 }
+    if ( (_missed < 1) or !AcMissedOn() ) { return undefined }
+    let _owed = AcOwed()
+    let _i = 0
+    while ( _i < ArrayLength(_modules) ) {
+        let _id = _modules[_i].id
+        _i += 1
+        StructSet(_owed, String(_id), Min(AcOwes(_owed, _id) + _missed, AC_OWED_MAX))
+    }
+    FileDataWrite("owed", _owed)
+    AcLog("missed days: " + String(_missed))
+    return undefined
+}
+
+AcButtonText = func() {
+    let _state = AcT("OFF", "꺼짐", "关", "關閉")
+    if ( AcMissedOn() ) { _state = AcT("ON", "켜짐", "开", "開啟") }
+    return "Auto Collect: " + AcT("Missed days", "놓친 날짜", "错过的天数", "錯過的天數") + " [" + _state + "]"
+}
+
+-- On the title screen's Extras page
+AcButton = func() {
+    if ( !AcSettings() ) { return undefined }
+    let _text = AcButtonText()
+    if ( _text == ac_button ) { return undefined }
+    ac_button = _text
+    MainMenuButtonAdd("missed_days", _text, AcOnButton)
+    return undefined
+}
+
+AcOnButton = func(_id) {
+    if ( !AcSettings() ) { return undefined }
+    let _on = !AcMissedOn()
+    let _open = StructGet(ac_game, "db_open")
+    let _write = StructGet(ac_game, "db_write")
+    let _close = StructGet(ac_game, "db_close")
+    let _save = StructGet(ac_game, "db_force_save_soft")
+    _open("local settings")
+    _write(AC_ID, "missed_days", _on)
+    _close()
+    _save("local settings")
+    AcButton()
+    AcLog("missed days: " + String(_on))
+    -- the page keeps a button's old text until it is opened again: say the new state
+    ShowMessage(AcButtonText())
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+
+-- The flag is set only once the items are in the store, so leaving the hideout in between loses nothing.
+AcMakeCrate = func(_module) {
+    let _inst = ac_api.instance_create_depth(AC_AWAY, AC_AWAY, 0, _module.object)
+    ac_api.variable_instance_set(_inst, "visible", false)
+    ac_crate = { id : _module.id, slot : _module.slot, extra : _module.extra, inst : _inst, items : undefined, wait : 0 }
+    return undefined
+}
+
+-- This output is used up: the day's own, or one that was owed.
+AcUsed = func(_crate) {
+    if ( !_crate.extra ) { return AcTake(_crate.id) }
+    let _owed = AcOwed()
+    StructSet(_owed, String(_crate.id), Max(0, AcOwes(_owed, _crate.id) - 1))
+    FileDataWrite("owed", _owed)
+    return undefined
+}
+
+-- Hand the crate to the player, as one made with [F].
+AcGive = func(_crate) {
+    let _player = ac_api.instance_find(ac_player, 0)
+    ac_api.variable_instance_set(_crate.inst, "x", ac_api.variable_instance_get(_player, "x"))
+    ac_api.variable_instance_set(_crate.inst, "y", ac_api.variable_instance_get(_player, "y"))
+    ac_api.variable_instance_set(_crate.inst, "depth", 6 - ac_api.variable_instance_get(_player, "y"))
+    ac_api.variable_instance_set(_crate.inst, "visible", true)
+    AcUsed(_crate)
+    return undefined
+}
+
+AcRemoveCrate = func(_inst) {
+    let _open = StructGet(ac_game, "db_open")
+    let _delete = StructGet(ac_game, "db_section_delete")
+    let _close = StructGet(ac_game, "db_close")
+    _open("all loot")
+    _delete("chest_" + String(_inst))
+    _close()
+    ac_api.instance_destroy(_inst)
+    return undefined
+}
+
+AcCrateStep = func() {
+    let _crate = ac_crate
+    let _inst = _crate.inst
+    if ( !ac_api.instance_exists(_inst) ) {
+        ac_crate = undefined
+        StructSet(ac_skip, String(_crate.id), true)
+        AcLog("module " + String(_crate.id) + ": its crate went away, left for [F]")
+        return undefined
+    }
+    if ( !IsArray(_crate.items) ) {
+        _crate.wait += 1
+        if ( _crate.wait > AC_CRATE_WAIT ) {
+            ac_crate = undefined
+            StructSet(ac_skip, String(_crate.id), true)
+            AcRemoveCrate(_inst)
+            AcLog("module " + String(_crate.id) + ": its crate got no items, left for [F]")
+        }
+        return undefined
+    }
+    ac_crate = undefined
+    if ( !_crate.extra and AcTaken(_crate.id, _crate.slot) ) {
+        -- Taken with [F] in the meantime
+        AcRemoveCrate(_inst)
+        return undefined
+    }
+    let _key = String(_crate.id)
+    let _store = AcStore()
+    let _list = AcKept(_store, _key)
+    let _had = ArrayLength(_list)
+    let _new = 0
+    let _i = 0
+    while ( _i < ArrayLength(_crate.items) ) {
+        let _row = _crate.items[_i]
+        _i += 1
+        if ( !IsStruct(_row) ) { continue }
+        if ( !IsString(StructGet(_row, "item")) or !IsNumber(StructGet(_row, "quantity")) ) { continue }
+        if ( !ItemExists(_row.item) or !(_row.quantity > 0) ) { continue }
+        _row.seen = true
+        _row.placement = "other inventory"
+        if ( StructExists(_row, "search_tier") ) { StructRemove(_row, "search_tier") }
+        ArrayPush(_list, { loot : _row })
+        _new += 1
+    }
+    StructSet(_store, _key, _list)
+    FileDataWrite("store", _store)
+    if ( ArrayLength(AcKept(AcStore(), _key)) != (_had + _new) ) {
+        -- Not kept: hand the crate to the player instead.
+        AcGive(_crate)
+        StructSet(ac_skip, _key, true)
+        AcLog("module " + _key + ": the save did not take the items, the crate is on the floor")
+        return undefined
+    }
+    AcUsed(_crate)
+    AcRemoveCrate(_inst)
+    if ( _new > 0 ) { ac_fresh = true }
+    AcLog("module " + _key + ": " + String(_new) + " stacks collected")
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Stacks and space
+-- ---------------------------------------------------------------------------------------------
+
+-- Other mods' data on an item, as text. An emptied badge list is no data.
+AcData = func(_row) {
+    let _data = StructGet(_row, "mod_data")
+    if ( !IsStruct(_data) ) { return "" }
+    let _names = StructGetNames(_data)
+    if ( ArrayLength(_names) == 0 ) { return "" }
+    if ( (ArrayLength(_names) == 1) and (_names[0] == "__r3b") ) {
+        let _badges = StructGet(_data, "__r3b")
+        if ( !IsStruct(_badges) ) { return "" }
+        if ( ArrayLength(StructGetNames(_badges)) == 0 ) { return "" }
+    }
+    let _text = JsonStringify(_data, false)
+    if ( _text == "" ) { return "?" }
+    return _text
+}
+
+AcOwn = func(_row) { return StructGet(_row, "created_from_player") == true }
+
+AcStacks = func(_row) {
+    let _kind = ItemGetCategory(_row.item)
+    if ( (_kind == "weapon") or (_kind == "container") ) { return false }
+    return ItemGetStackLimit(_row.item) > 1
+}
+
+AcLike = func(_a, _b) {
+    if ( _a.item != _b.item ) { return false }
+    if ( StructGet(_a, "durability") != StructGet(_b, "durability") ) { return false }
+    if ( AcOwn(_a) != AcOwn(_b) ) { return false }
+    let _data = AcData(_a)
+    return (_data != "?") and (_data == AcData(_b))
+}
+
+AcGood = func(_row) {
+    if ( !IsStruct(_row) ) { return false }
+    if ( !IsString(StructGet(_row, "item")) or !IsNumber(StructGet(_row, "quantity")) ) { return false }
+    return _row.quantity > 0
+}
+
+-- Move as much of _src as goes onto the stacks in _rows. Returns how much went.
+AcOnto = func(_src, _rows) {
+    let _limit = ItemGetStackLimit(_src.item)
+    let _went = 0
+    let _i = 0
+    while ( (_i < ArrayLength(_rows)) and (_src.quantity > 0) ) {
+        let _dst = _rows[_i]
+        _i += 1
+        if ( !AcGood(_dst) ) { continue }
+        if ( _dst.item != _src.item ) { continue }
+        let _add = Min(_limit - _dst.quantity, _src.quantity)
+        if ( _add <= 0 ) { continue }
+        if ( !AcLike(_dst, _src) ) { continue }
+        _dst.quantity = _dst.quantity + _add
+        _src.quantity = _src.quantity - _add
+        _went += _add
+    }
+    return _went
+}
+
+AcHolds = func(_id) {
+    if ( !StructExists(ac_holds, _id) ) {
+        let _held = ""
+        if ( ItemExists(_id) ) {
+            if ( ItemGetCategory(_id) == "container" ) {
+                let _f = StructGet(ac_game, "item_container_get_item_id")
+                _held = _f(_id)
+                if ( !IsString(_held) ) { _held = "" }
+            }
+        }
+        StructSet(ac_holds, _id, _held)
+    }
+    return StructGet(ac_holds, _id)
+}
+
+-- A filled container keeps a count only, so nothing worn or marked goes in.
+AcInto = func(_src, _rows) {
+    let _went = 0
+    let _i = 0
+    while ( (_i < ArrayLength(_rows)) and (_src.quantity > 0) ) {
+        let _box = _rows[_i]
+        _i += 1
+        if ( !AcGood(_box) ) { continue }
+        if ( AcHolds(_box.item) != _src.item ) { continue }
+        let _has = StructGet(_box, "container_amount")
+        if ( _has == undefined ) { _has = 0 }
+        if ( !IsNumber(_has) ) { continue }
+        let _add = Min(AC_BOX_MAX - _has, _src.quantity)
+        if ( _add <= 0 ) { continue }
+        StructSet(_box, "container_amount", _has + _add)
+        _src.quantity = _src.quantity - _add
+        _went += _add
+    }
+    return _went
+}
+
+AcSize = func(_id) {
+    if ( !ItemExists(_id) ) { return undefined }
+    let _size = ItemGetSize(_id)
+    if ( !IsArray(_size) ) { return undefined }
+    return _size
+}
+
+AcEmptyGrid = func() {
+    let _grid = []
+    while ( ArrayLength(_grid) < (AC_COLS * AC_ROWS) ) { ArrayPush(_grid, false) }
+    return _grid
+}
+
+AcMark = func(_grid, _x, _y, _w, _h) {
+    let _r = _y
+    while ( _r < (_y + _h) ) {
+        let _c = _x
+        while ( _c < (_x + _w) ) {
+            _grid[_r * AC_COLS + _c] = true
+            _c += 1
+        }
+        _r += 1
+    }
+    return undefined
+}
+
+-- The cells in use on a tab, undefined when that can't be told for sure (an item of a removed mod, say).
+AcGrid = func(_rows) {
+    let _grid = AcEmptyGrid()
+    let _i = 0
+    while ( _i < ArrayLength(_rows) ) {
+        let _row = _rows[_i]
+        _i += 1
+        if ( !IsStruct(_row) ) { continue }
+        if ( StructGet(_row, "quantity") == 0 ) { continue }
+        if ( !AcGood(_row) or !IsNumber(StructGet(_row, "x")) or !IsNumber(StructGet(_row, "y")) ) { return undefined }
+        let _s = AcSize(_row.item)
+        if ( _s == undefined ) { return undefined }
+        let _w = _s[0]
+        let _h = _s[1]
+        if ( StructGet(_row, "rotation") == 90 ) {
+            _w = _s[1]
+            _h = _s[0]
+        }
+        -- the game's own rounding
+        let _x = Floor((_row.x + 1) / AC_CELL)
+        let _y = Floor((_row.y + 1) / AC_CELL)
+        if ( (_x < 0) or (_y < 0) or ((_x + _w) > AC_COLS) or ((_y + _h) > AC_ROWS) ) { return undefined }
+        AcMark(_grid, _x, _y, _w, _h)
+    }
+    return _grid
+}
+
+AcFree = func(_grid, _x, _y, _w, _h) {
+    let _r = _y
+    while ( _r < (_y + _h) ) {
+        let _c = _x
+        while ( _c < (_x + _w) ) {
+            if ( _grid[_r * AC_COLS + _c] ) { return false }
+            _c += 1
+        }
+        _r += 1
+    }
+    return true
+}
+
+-- The first free place for _row, as it lies or turned: sets its position and marks the grid.
+AcPlace = func(_grid, _row) {
+    let _s = AcSize(_row.item)
+    if ( _s == undefined ) { return false }
+    let _w = _s[0]
+    let _h = _s[1]
+    let _turn = 0
+    while ( _turn < 2 ) {
+        let _y = 0
+        while ( (_y + _h) <= AC_ROWS ) {
+            let _x = 0
+            while ( (_x + _w) <= AC_COLS ) {
+                if ( AcFree(_grid, _x, _y, _w, _h) ) {
+                    AcMark(_grid, _x, _y, _w, _h)
+                    _row.x = _x * AC_CELL
+                    _row.y = _y * AC_CELL
+                    _row.rotation = _turn * 90
+                    return true
+                }
+                _x += 1
+            }
+            _y += 1
+        }
+        if ( _w == _h ) { break }
+        _w = _s[1]
+        _h = _s[0]
+        _turn += 1
+    }
+    return false
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Stash tabs
+-- ---------------------------------------------------------------------------------------------
+
+-- The stored rows themselves, undefined for a tab that was never written.
+AcTab = func(_num) {
+    let _f = StructGet(ac_game, "db_read_ext")
+    let _rows = _f("chest", "chest_" + String(_num), "items", undefined)
+    if ( IsArray(_rows) ) { return _rows }
+    return undefined
+}
+
+AcPut = func(_num, _row) {
+    let _rows = AcTab(_num)
+    if ( _rows == undefined ) {
+        -- Written empty first: writing can save the game, and the item must be in one place only when it does.
+        let _open = StructGet(ac_game, "db_open")
+        let _write = StructGet(ac_game, "db_write")
+        let _close = StructGet(ac_game, "db_close")
+        _open("chest")
+        _write("chest_" + String(_num), "items", [])
+        _close()
+        _rows = AcTab(_num)
+        if ( _rows == undefined ) { return false }
+    }
+    let _grid = AcGrid(_rows)
+    if ( _grid == undefined ) { return false }
+    if ( !AcPlace(_grid, _row) ) { return false }
+    -- An emptied row can still sit in the cell. The game drops such rows as well.
+    let _z = ArrayLength(_rows) - 1
+    while ( _z >= 0 ) {
+        if ( !AcGood(_rows[_z]) ) { ArrayDelete(_rows, _z, 1) }
+        _z -= 1
+    }
+    ArrayPush(_rows, _row)
+    return true
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- The move: one stack at a time, first into filled containers, then onto stacks, then to a free place. Each step looks
+-- at one tab and changes both sides at once, so it can stop after any of them.
+-- ---------------------------------------------------------------------------------------------
+
+AcStart = func() {
+    ac_job = { keys : StructGetNames(AcStore()), key : 0, row : 0, phase : 0, tab : 0, tabs : StashPageCount(),
+               full : {}, fresh : ac_fresh, units : ac_units, lost : ac_lost, packing : false, budget : 0 }
+    ac_fresh = false
+    ac_units = 0
+    ac_lost = 0
+    return undefined
+}
+
+AcNextRow = func(_job, _by) {
+    _job.row += _by
+    _job.phase = 0
+    _job.tab = 0
+    return undefined
+}
+
+-- False when there is nothing left to move.
+AcMoveStep = func(_job) {
+    if ( _job.key >= ArrayLength(_job.keys) ) { return false }
+    let _list = AcKept(AcStore(), _job.keys[_job.key])
+    if ( _job.row >= ArrayLength(_list) ) {
+        _job.key += 1
+        AcNextRow(_job, -(_job.row))
+        return true
+    }
+    let _row = _list[_job.row].loot
+    if ( !AcGood(_row) ) {
+        ArrayDelete(_list, _job.row, 1)
+        AcNextRow(_job, 0)
+        return true
+    }
+    if ( !ItemExists(_row.item) ) {
+        -- its mod is off: it waits
+        AcNextRow(_job, 1)
+        return true
+    }
+    if ( _job.tab >= _job.tabs ) {
+        if ( _job.phase == 2 ) {
+            StructSet(_job.full, _row.item, true)
+            AcNextRow(_job, 1)
+        } else {
+            _job.phase += 1
+            _job.tab = 0
+        }
+        return true
+    }
+    let _tab = _job.tab
+    if ( _job.phase == 2 ) {
+        if ( StructExists(_job.full, _row.item) ) {
+            _job.tab = _job.tabs
+            return true
+        }
+        _job.budget -= AC_COLS * AC_ROWS
+        if ( AcPut(_tab, _row) ) {
+            ArrayDelete(_list, _job.row, 1)
+            _job.units += _row.quantity
+            AcNextRow(_job, 0)
+        } else {
+            _job.tab += 1
+        }
+        return true
+    }
+    if ( !AcStacks(_row) ) {
+        _job.phase = 2
+        _job.tab = 0
+        return true
+    }
+    _job.tab += 1
+    let _rows = AcTab(_tab)
+    if ( _rows == undefined ) { return true }
+    _job.budget -= ArrayLength(_rows)
+    if ( _job.phase == 0 ) {
+        if ( (StructGet(_row, "durability") == 100) and (AcData(_row) == "") ) { _job.units += AcInto(_row, _rows) }
+    } else {
+        _job.units += AcOnto(_row, _rows)
+    }
+    if ( _row.quantity <= 0 ) {
+        ArrayDelete(_list, _job.row, 1)
+        AcNextRow(_job, 0)
+    }
+    return true
+}
+
+-- What stays in a module's store: stacked, and no more than fits in it. The oldest items stay.
+AcPack = func(_key, _job) {
+    let _list = AcKept(AcStore(), _key)
+    let _grid = AcEmptyGrid()
+    let _i = 0
+    while ( _i < ArrayLength(_list) ) {
+        let _row = _list[_i].loot
+        if ( AcGood(_row) ) {
+            if ( ItemExists(_row.item) ) {
+                if ( AcStacks(_row) ) {
+                    let _before = []
+                    let _k = 0
+                    while ( _k < _i ) {
+                        if ( _list[_k].loot.item == _row.item ) { ArrayPush(_before, _list[_k].loot) }
+                        _k += 1
+                    }
+                    AcOnto(_row, _before)
+                }
+                if ( _row.quantity > 0 ) {
+                    if ( !AcPlace(_grid, _row) ) {
+                        _job.lost += _row.quantity
+                        AcLog("lost: " + String(_row.quantity) + " x " + _row.item)
+                        _row.quantity = 0
+                    }
+                }
+            }
+        }
+        if ( AcGood(_row) ) { _i += 1 } else { ArrayDelete(_list, _i, 1) }
+    }
+    return undefined
+}
+
+AcFinish = func(_job) {
+    let _left = AcCount(AcStore())
+    if ( _job.fresh or (_job.units > 0) ) {
+        AcSave()
+        AcLog("stored " + String(_job.units) + ", waiting " + String(_left) + ", lost " + String(_job.lost))
+    }
+    let _text = ""
+    if ( _job.units > 0 ) {
+        _text = AcT("Auto Collect: " + String(_job.units) + " items stored in your stash.",
+                    "자동 수집: 물품 " + String(_job.units) + "개를 보관함에 넣었습니다.",
+                    "自动收集：已将 " + String(_job.units) + " 件物品存入库存。",
+                    "自動收集：已將 " + String(_job.units) + " 件物品存入儲藏箱。")
+    }
+    if ( (_left > 0) and (_job.fresh or (_job.units > 0)) ) {
+        if ( _text != "" ) { _text = _text + " " }
+        _text = _text + AcT("Stash full: " + String(_left) + " items wait in the modules.",
+                            "보관함이 가득 차 물품 " + String(_left) + "개가 모듈에 남아 있습니다.",
+                            "库存已满：" + String(_left) + " 件物品留在模块中。",
+                            "儲藏箱已滿：" + String(_left) + " 件物品留在模組中。")
+    }
+    if ( _job.lost > 0 ) {
+        _text = _text + " " + AcT("The modules are full too: " + String(_job.lost) + " items lost.",
+                                  "모듈도 가득 차 물품 " + String(_job.lost) + "개를 잃었습니다.",
+                                  "模块也已满：损失了 " + String(_job.lost) + " 件物品。",
+                                  "模組也已滿：損失了 " + String(_job.lost) + " 件物品。")
+    }
+    if ( _text != "" ) { CoopNotice(_text, 4) }
+    return undefined
+}
+
+-- The inventory was opened in between: what moved is moved, the rest goes on afterwards.
+AcPause = func() {
+    let _job = ac_job
+    ac_job = undefined
+    if ( _job.fresh ) { ac_fresh = true }
+    ac_units += _job.units
+    ac_lost += _job.lost
+    if ( _job.units > 0 ) { AcSave() }
+    return undefined
+}
+
+AcJobStep = func() {
+    -- Put away first: after an error the next look starts clean.
+    let _job = ac_job
+    ac_job = undefined
+    if ( !_job.packing ) {
+        _job.budget = AC_BUDGET
+        let _more = true
+        while ( _more and (_job.budget > 0) ) {
+            _job.budget -= 5
+            _more = AcMoveStep(_job)
+        }
+        if ( !_more ) {
+            _job.packing = true
+            _job.key = 0
+        }
+        ac_job = _job
+        return undefined
+    }
+    if ( _job.key < ArrayLength(_job.keys) ) {
+        if ( _job.fresh ) { AcPack(_job.keys[_job.key], _job) }
+        _job.key += 1
+        ac_job = _job
+        return undefined
+    }
+    AcFinish(_job)
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+
+AcReady = func() {
+    if ( !GameIsInHub() or !PlayerExists() ) { return false }
+    -- The screen keeps its own copy of the stash. A guest's modules and stash are their own, as in the game.
+    return !InventoryIsOpen()
+}
+
+AcTick = func() {
+    if ( !AcReady() ) {
+        ac_closed = 0
+        if ( ac_job != undefined ) { AcPause() }
+        if ( !GameIsInHub() and AcIsGuest() ) { ac_guest = true }
+        if ( !PlayerExists() ) {
+            if ( AcBridge() ) { AcButton() }
+        }
+        return undefined
+    }
+    if ( ac_closed < AC_SETTLE ) {
+        ac_closed += 1
+        ac_look = 0
+        ac_retry = 0        -- there may be room now
+        return undefined
+    }
+    if ( !AcBridge() ) { return undefined }
+    if ( ac_crate != undefined ) { return AcCrateStep() }
+    if ( ac_job != undefined ) { return AcJobStep() }
+    ac_look -= 1
+    ac_retry -= 1
+    if ( ac_look <= 0 ) {
+        let _modules = AcModules()
+        AcCountDays(_modules)
+        let _module = AcNextModule(_modules)
+        if ( _module != undefined ) { return AcMakeCrate(_module) }
+        ac_look = AC_LOOK
+    }
+    if ( ac_fresh or (ac_retry <= 0) ) {
+        ac_retry = AC_RETRY
+        if ( AcCount(AcStore()) > 0 ) { AcStart() }
+    }
+    return undefined
+}
+
+AcEnterHub = func() {
+    ac_crate = undefined
+    ac_job = undefined
+    ac_fresh = false
+    ac_units = 0
+    ac_lost = 0
+    ac_closed = 0
+    ac_skip = {}
+    return undefined
+}
+
+EventAssignFunction("enter_hub", AcEnterHub)
+EventAssignFunction("loot_generated", func(_chest, _type, _loot) {
+    if ( ac_crate == undefined ) { return undefined }
+    if ( _chest == ac_crate.inst ) { ac_crate.items = _loot }
+    return undefined
+})
+EventAssignFunction("draw_gui", AcTick)
+
+AcLog("loaded " + AC_VERSION)

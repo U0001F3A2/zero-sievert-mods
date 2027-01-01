@@ -1,0 +1,120 @@
+// The game's sort menu (dropdown_inventory_sort_player.ui) for the open body or crate.
+build UiRoot {
+	ltrb = [0, 0, 1920, 1080]
+
+	// the menu on the kit: a dark plate round its rows (InvKitMenuDraw), the lit row with the yellow edge
+	build UiRectangle {
+		fillAlpha = 0
+		borderAlpha = 0
+		draw = fn { InvKitMenuDraw(children) }
+		// The one pop-up placement (scripts/ux_popup, round bl): beside the sort key that opened it (data.context_menu_anchor;
+		// the pointer without one), whole on screen, measured from its rows (240 wide, their font's height).
+		var rowCount = 4
+		var place = UxMenuPlaceRows(rowCount, 240, "font_munro_32px", UxMenuAnchorTake())
+		size = [place[2], place[3]]
+		xy = [place[0], place[1]]
+
+		identifier = "context menu"
+
+		layoutVerticalList = ["center", 2]
+		UxMenuKbBegin()	// its rows are listed for the keyboard as they are built (scripts/ux_popup)
+
+		// Tab, Esc and B close the menu first, as the right-click menu does (the same casts as context_menu.ui)
+		captureCast = ["pause", "inventory", "back", "alt"]
+		click = fn(button) {
+			CallInherited()
+			OnionLayerDeleteCurrent()
+		}
+		
+			build UiContextMenuButton {
+				kit = true
+				font = "font_munro_32px"
+				label = Translate("inventory.sort.sort_price")
+				// the keyboard's Up / Down choose it and Enter presses it (scripts/ux_popup, ux_menu_kb); the pad focuses the first row
+				identifier = "menu row price"
+				captureCast = "act menu row price"
+				padDefault = true
+				UxMenuKbAdd("menu row price")
+
+				width = 240
+
+				captureClick = "action"
+				click = fn {
+					CallInherited()
+					OnionLayerDeleteCurrent()
+					InventorySort(1, "other inventory")
+				}
+			}
+		
+		step = fn {
+			if (UiMouseCheckButtonPressed() == true
+			&& UiMouseOverContext() == false) ||
+			UiGamepadBackReleased()
+			{
+				CallInherited()
+				OnionLayerDeleteCurrent()
+		
+			}
+		}
+
+		build UiContextMenuButton {
+				kit = true
+			font = "font_munro_32px"
+			label = Translate("inventory.sort.sort_weight")
+			// the keyboard's Up / Down choose it and Enter presses it (scripts/ux_popup, ux_menu_kb); the pad focuses the first row
+			identifier = "menu row weight"
+			captureCast = "act menu row weight"
+			UxMenuKbAdd("menu row weight")
+
+			width = 240
+
+			captureClick = "action"
+			click = fn {
+				CallInherited()
+				OnionLayerDeleteCurrent()
+				InventorySort(2, "other inventory")
+			}
+		}
+
+
+		build UiContextMenuButton {
+				kit = true
+			font = "font_munro_32px"
+			label = Translate("inventory.sort.sort_type")
+			// the keyboard's Up / Down choose it and Enter presses it (scripts/ux_popup, ux_menu_kb); the pad focuses the first row
+			identifier = "menu row type"
+			captureCast = "act menu row type"
+			UxMenuKbAdd("menu row type")
+
+			width = 240
+
+			captureClick = "action"
+			click = fn {
+				CallInherited()
+				OnionLayerDeleteCurrent()
+				InventorySort(3, "other inventory")
+			}
+		}
+
+		build UiContextMenuButton {
+				kit = true
+			font = "font_munro_32px"
+			label = Translate("item.sort_quantity")
+			// the keyboard's Up / Down choose it and Enter presses it (scripts/ux_popup, ux_menu_kb); the pad focuses the first row
+			identifier = "menu row quantity"
+			captureCast = "act menu row quantity"
+			UxMenuKbAdd("menu row quantity")
+
+			width = 240
+
+			captureClick = "action"
+			click = fn {
+				CallInherited()
+				OnionLayerDeleteCurrent()
+				InventorySort(6, "other inventory")
+			}
+		}
+
+	}
+
+}

@@ -1,0 +1,25 @@
+// The sort key for the body or crate, where the stash screen has the stash's. While something in it is still to be
+// searched the order would give it away: the mod says so instead (sw_sort_ask).
+build UiSpriteButton {
+	identifier = "stash sort button"
+	sprite = "s_hud_button_sort"
+	ltrb = [1680, 160, 1720, 200]
+	kit = true
+
+	hoverImage = 1
+	hoverColor = c_white
+	heldImage = 1
+	heldColor = c_white
+
+	captureClick = "action"
+
+	click = fn {
+		CallInherited()
+		if (data.sw_sort_unseen == true) {
+			data.sw_sort_ask = true
+		} else {
+			data.context_menu_anchor = [drawLeft, drawTop, drawRight, drawBottom]
+			OnionLayerAddTop("scroll_everything/sort_menu.ui","sort menu")
+		}
+	}
+}

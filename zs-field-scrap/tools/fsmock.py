@@ -134,6 +134,13 @@ class Game:
         self.slots = {"weapon slot 1": None, "weapon slot 2": None, "armor slot": None, "headset slot": None,
                       "backpack slot": None, **{"quick slot %d" % i: None for i in range(1, 7)}}
         self.container = None        # the open container: a list of loot
+        self.ui, self.target = {}, 5.0
+        self.context, self.roots, self.ui_files = ["base"], ["base"], {}
+        self.key_on, self.keys_built, self.broken = False, 0, False     # the Scrap all button
+        self.drag_on, self.tracked, self.quest = None, set(), set()
+        self.pet = False             # the container is a pet's pack
+        self.ground = []             # the other side of the bag's own screen
+        self.window = None           # another mod's own window (ContainerOpen) is what is open
         self.trader_stock = []
         self.tables = {"buy inventory": [], "sell inventory": []}   # the trade screen's tables
         # The bag as the game last saved it ("Inventory/items"). The screen is built from it when the
@@ -193,11 +200,69 @@ class Game:
         for name in ("scrap_get_quantity", "scrap_get_item", "item_get_scrap", "item_get_value", "item_get_weight",
                      "loot_get_durability", "base_module_get_level", "skill_hunter_obtained",
                      "ui_inventory_check_weight", "ux_confirm_open", "is_in_hub", "inventory_write_to_db",
-                     "inventory_add_item"):
+                     "inventory_add_item", "uiGetData", "uiLayerGetRoot", "uiFindRelaxed",
+                     "ui_convert_element_to_loot", "ui_convert_loot_to_element", "uiOpenExisting", "uiClose",
+                     "uiFileExecute", "__uiFileEnsure", "__uiGlobal"):
             if name not in self.missing_fns:
                 G[name] = GmlMethod(getattr(self, "g_" + name), name)
         if self.shared_gml:
             G["gml"] = self._factory()
+
+    # the open container on the screen (ui_chest_populate): a grid of elements, each holding its loot
+    def g_uiGetData(self):
+        # player_action_open_inventory: the bag's own screen is a container without a target (the ground)
+        self.ui.update(chest_using=self.inv_open and not self.trading, chest_target=None if self.container is None else self.target)
+        return self.ui
+
+    def g_uiLayerGetRoot(self, layer):
+        return {"root": layer} if self.inv_open else None
+
+    def g_uiFindRelaxed(self, root, name, quiet=False):
+        if root is None:
+            return None
+        if name == "field scrap all":
+            return {} if self.key_on else None
+        if name == "container hint move":
+            return {} if self.container is not None else None      # a pet's pack has it too
+        assert name == "other inventory", name
+        return {"__children": [{"__lootStruct": l} for l in (self.ground if self.container is None else self.container)]}
+
+    def g___uiGlobal(self):
+        return {"__contextStack": self.context, "__rootStack": self.roots}
+
+    def g_uiOpenExisting(self, el):
+        self.context.insert(0, el)
+        self.roots.insert(0, el)
+
+    def g_uiClose(self):
+        if self.context.pop(0) is self.roots[0]:
+            self.roots.pop(0)
+
+    def g___uiFileEnsure(self, key):
+        return self.ui_files.setdefault(key, {"__absolutePath": "nowhere"})
+
+    def g_uiFileExecute(self, key):
+        assert os.path.isfile(self.ui_files[key]["__absolutePath"]) and self.ui["fs_all_label"]
+        if self.broken:
+            self.context.insert(0, "half built")
+            raise GmlError("the button")
+        self.key_on = True
+        self.keys_built += 1
+
+    def g_ui_convert_element_to_loot(self, el):
+        return el["__lootStruct"]
+
+    def g_ui_convert_loot_to_element(self, loot, cls, where, root):
+        assert cls == 77 and where == loot["placement"] == "other inventory" and 0 < loot["quantity"] <= ITEMS[loot["item"]][4], loot
+        assert 0 <= loot["x"] <= 112 and 0 <= loot["y"] <= 160 and loot["x"] % 16 == loot["y"] % 16 == 0, loot
+        for o in self.container:
+            w, h = ITEMS[o["item"]][3]
+            if o["rotation"] == 90:
+                w, h = h, w
+            x, y = (o["x"] + 1) // 16, (o["y"] + 1) // 16
+            assert not (x <= loot["x"] / 16 < x + w and y <= loot["y"] / 16 < y + h), ("overlap", loot, o)
+        self.container.append(loot)
+        return {"__lootStruct": loot}
 
     # the game's scripts (bytecode order)
     def g_is_in_hub(self):
@@ -373,6 +438,7 @@ class Game:
 
     def open_inventory(self, container=None):
         self.inv_open = True
+        self.key_on = False
         self.container = container
         self.record = copy.deepcopy(self.bag)
 
@@ -497,7 +563,7 @@ class Game:
     # -- mod runtime ---------------------------------------------------------------------------
     def _entry(self):
         return self.G["Mods_Data"].setdefault(self.registry_key, {
-            "enabled": True, "mod_name": self.registry_key, "mod_id": MOD_ID, "event_functions": {}})
+            "enabled": True, "file_path": MOD_DIR, "mod_name": self.registry_key, "mod_id": MOD_ID, "event_functions": {}})
 
     def fire(self, event, *args):
         fn = self.events.get(event)
@@ -614,11 +680,18 @@ class Game:
                 "factory called without the is_vec3/is_vec4 placeholders"
         api = {
             "variable_global_get": lambda n: G.get(n),
-            "asset_get_index": lambda n: -1,
+            "asset_get_index": lambda n: 77 if n == "class_ui_item" and "class_ui_item" not in self.missing_fns else -1,
+            "variable_instance_get": self._instance_get,
+            "file_exists": os.path.isfile,
             "method": lambda s, i: None,
             "is_method": lambda v: isinstance(v, GmlMethod),
         }
         return catspeak.CatStruct({k: (lambda f: (lambda env, *a: _cat(f(*a))))(f) for k, f in api.items()})
+
+    def _instance_get(self, inst, key):
+        if inst is None:
+            raise GmlError("variable_instance_get: undefined is not an instance")
+        return {"mods5_win": self.window, "dlc_pet": True if self.pet else None}.get(key)
 
     def _struct(self, s):
         return self.G if s == -5 else s
@@ -869,6 +942,10 @@ class Game:
             "GameIsInHub": lambda env: g.room == "r_hub",
             "PlayerExists": lambda env: g.player,
             "InventoryIsOpen": lambda env: g.inv_open,
+            "ItemDragGet": lambda env: g.drag_on,
+            "ItemIsQuestItem": lambda env, i: i in g.quest,
+            "ItemGetTracked": lambda env, i: [{"kind": "craft"}] if i in g.tracked else [],
+            "ArrayDelete": lambda env, a, i, n: a.__delitem__(slice(int(i), int(i + n))),
             "CoopIsActive": lambda env: g.coop_active,
             "CoopIsHost": lambda env: (not g.coop_active) or g.coop_host,
             "CoopNotice": notice,

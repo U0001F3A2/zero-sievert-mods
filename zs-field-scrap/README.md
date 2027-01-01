@@ -10,8 +10,8 @@ During a raid (or anywhere outside the hideout), with the Forge at level 3 or mo
 1. Open the inventory. Right-click an item in your bag, quick slots, weapon slots, worn armor or
    headset, or in any crate, cache, body or ground bag you have open. Every item the hideout's Scrap works on has a **Scrap**
    row; items it doesn't (keys, valuables, containers, backpacks, scrap itself) have none.
-2. Pick **Scrap**. It is gone at once, without a question; the scrap (and a gun's parts and rounds) is in
-   your bag: "Scrapped AK-74: +69 Scrap weapon, and its 2 parts and 30 rounds back."
+2. Pick **Scrap**. It is gone at once, without a question; the scrap (and a gun's parts) is in
+   your bag: "Scrapped AK-74: +69 Scrap weapon, and its 2 parts back. 30 rounds left there."
 
 - **Forge:** below level 3 there is no Scrap row in a raid, as in the game (see Options).
 - **Amount:** what the game gives in a raid: half the hideout amount, three quarters with the Forge at
@@ -19,9 +19,15 @@ During a raid (or anywhere outside the hideout), with the Forge at level 3 or mo
 - **Parts and rounds (guns only):** every part on the gun comes back, the gun's default parts (stock, magazine, ...)
   too, and the rounds loaded in it. Data other mods keep on a part (Quality of Life's Protect, ...)
   comes back with it.
+- **Rounds:** with a body, crate or ground bag open they stay in it: onto stacks of the same, else in free cells. With
+  nothing open, no room there, or another mod's own window, they come to your bag.
 - **Scrap with parts (guns only):** a second row. The gun and every part on it are scrapped in one go,
-  each part for what it gives when scrapped on its own, and the loaded rounds come back. A part that
+  each part for what it gives when scrapped on its own. A part that
   can't be scrapped comes back.
+- **Scrap all:** a button under what is in an open body, crate or ground bag. Take what you want first, then click it twice
+  ("Scrap 12?"): everything left with a Scrap row is scrapped, guns with their parts, then the rounds and other ammo.
+  Left alone: items marked with Quality of Life's Protect or favorites, items you track, quest items, and what wasn't searched
+  when it asked. A gun's attachments of that kind come to your bag. If the scrap doesn't fit in your bag, the rest stays. Another click while it runs stops it. Solo and co-op host only.
 - **Stacking:** scrap and returned rounds go onto part-filled stacks in the bag and quick slots first, then
   into new ones. An item scrapped from the bag may use the cells it leaves. If the scrap still doesn't
   fit, nothing happens ("Not enough room in your bag").
@@ -65,12 +71,14 @@ Copy `mod/` to `<game>/Mods/Field Scrap/` and enable **Field Scrap** in the game
 The mod logs to `%LOCALAPPDATA%\ZERO_Sievert\mod_logs\field_scrap.log` (with `FS_PROBE` on).
 
 1. With the Forge below level 3: no Scrap row in a raid; the log says `the Forge is below level 3`.
-2. At level 3, the log has `loaded v0.6.2`, `probe: inventory_add_item found: 1` and `Scrap row on N items`.
-3. Scrap a gun with a scope from a crate: one click, no popup; the scope and rounds are in your bag.
+2. At level 3, the log has `loaded v0.7.0`, `probe: rounds can stay in a container: 1`, `probe: inventory_add_item found: 1` and `Scrap row on N items`.
+3. Scrap a gun with a scope from a crate: one click, no popup; the scope is in your bag and the rounds
+   are in the crate. Close and open it: they are still there.
 4. With a part-filled stack of that scrap in the bag, scrap again: the stack grows, on screen too, and the
    counts are still right after closing and opening the inventory.
 5. Fill the bag, then scrap a gun in it: the scrap lands in the gun's cells.
-6. **Scrap with parts** on a gun with a scope: weapon and material scrap, the rounds, no scope.
+6. **Scrap with parts** on a gun with a scope: weapon and material scrap, no scope.
+   **Scrap all** on a body: one click asks, the second scraps; take one thing out first and mark another as favorite to see it stay.
 7. In the hideout, Scrap opens the game's own "Scrap item?" popup.
 8. Co-op: as a guest, Scrap on a crate's item is refused; on your own it works.
 9. On the title screen, open Extras and click both options. In a raid with the Forge below level 3, a gun gives the hideout amount;

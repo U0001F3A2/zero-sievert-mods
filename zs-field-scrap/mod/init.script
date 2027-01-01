@@ -17,11 +17,13 @@
 -- What this mod does instead, in a raid:
 --   * no popup.
 --   * gives back a gun's parts (every part on it, the default ones too) and its loaded rounds.
+--     The rounds stay in the body or crate that is open, if one is and has room; else they come too.
 --     What doesn't fit in the bag is kept by the mod and given when there is room and the inventory
 --     is closed. It belongs to the raid: kept when the raid is extracted (then given in the hideout),
 --     dropped when the raid ends any other way (death, quit, crash), as the game puts the bag back.
 --   * guns have a second row, "Scrap with parts": the gun and its parts are scrapped in one go, each
 --     part for what it gives when scrapped on its own; the rounds come back.
+--   * an open body, crate or ground bag has a Scrap all button (ui/scrap_all.ui; see fs_all_frame).
 --   * scrapping something in a full bag works when its own cells are enough for the scrap.
 -- In the hideout the mod's rows are removed and the game's own Scrap works as always.
 -- Two options, both off at first (then everything is as above):
@@ -41,7 +43,7 @@
 
 FS_NAME = "Field Scrap"          -- must match meta.ini name (the game's mod registry key)
 FS_ID = "field_scrap"            -- must match meta.ini id (ModLog writes mod_logs/<id>.log)
-FS_VERSION = "v0.6.2"            -- as meta.ini says
+FS_VERSION = "v0.7.0"            -- as meta.ini says
 FS_ACTION = "Scrap"              -- the game's own row name: the two rows show as one
 FS_ALL = "Scrap with parts"      -- the second row on guns: the parts are scrapped too
 FS_ALL_KO = "부착물까지 스크랩"  -- the same row in Korean (the game's Scrap row there: 스크랩)
@@ -83,6 +85,20 @@ fs_needed_api = ["variable_global_get", "asset_get_index", "method", "is_method"
 fs_needed_fns = ["scrap_get_quantity", "scrap_get_item", "item_get_scrap", "base_module_get_level"]
 fs_optional_fns = ["ui_inventory_check_weight", "ux_confirm_open", "inventory_write_to_db", "inventory_add_item"]
 -- read only for the full_amount option
+-- for leaving rounds in the open container; without them the rounds go to the bag
+fs_box_fns = ["uiGetData", "uiLayerGetRoot", "uiFindRelaxed", "ui_convert_element_to_loot", "ui_convert_loot_to_element"]
+-- for the Scrap all button; without them there is none
+fs_key_fns = ["uiOpenExisting", "uiClose", "uiFileExecute", "__uiFileEnsure", "__uiGlobal"]
+FS_KEY = "field_scrap/scrap_all.ui"     -- the button's name in the UI's file table
+FS_ALL_ASK = 240                 -- frames the button waits for the second click
+FS_ALL_TWICE = 30                -- ... and after the first, when a click is still a double click
+fs_folder = undefined            -- this mod's folder
+fs_all_off = false               -- no button: something is missing, or it failed once
+fs_all_file = false              -- the button's file is in the table
+fs_all_open = undefined          -- how deep the UI was open before the button was built: left so = it threw
+fs_all = undefined               -- the open container's state: { target, ask, run, skip, unseen, items, gains, room, count, look }
+fs_quiet = undefined             -- while Scrap all runs fs_scrap: what it did, instead of notices
+fs_box_class = undefined         -- class_ui_item, undefined: rounds go to the bag
 fs_full_fns = ["item_get_value", "item_get_weight", "loot_get_durability", "skill_hunter_obtained"]
 
 fs_log = func(_text) {
@@ -110,12 +126,14 @@ fs_t = func(_en, _ko, _zh, _zht) {
 -- Notices: shown in the player's language, logged in English
 fs_say = func(_en, _ko, _zh, _zht) {
     fs_log(_en)
+    if ( fs_quiet != undefined ) { return undefined }
     CoopNotice(fs_t(_en, _ko, _zh, _zht), 4)
 }
 
 -- a result: shorter, so the next prompt doesn't wait long behind it (notices queue)
 fs_tell = func(_en, _ko, _zh, _zht) {
     fs_log(_en)
+    if ( fs_quiet != undefined ) { return undefined }
     CoopNotice(fs_t(_en, _ko, _zh, _zht), 3)
 }
 
@@ -207,6 +225,7 @@ fs_get_api = func() {
     }
     -- back to this mod's own context before calling anything
     StructSet(-(5), "__Mods_Context_Current", _owner)
+    fs_folder = StructGet(_owner, "file_path")
     let _api = undefined
     if ( fs_api_usable(_shared) ) {
         _api = _shared
@@ -267,6 +286,27 @@ fs_ready = func() {
         if ( _f != undefined ) { StructSet(fs_fn, fs_full_fns[_i], _f) }
         _i += 1
     }
+    let _all = true
+    _i = 0
+    while ( _i < ArrayLength(fs_box_fns) ) {
+        let _f = fs_lookup_fn(fs_box_fns[_i])
+        if ( _f == undefined ) { _all = false }
+        StructSet(fs_fn, fs_box_fns[_i], _f)
+        _i += 1
+    }
+    if ( _all ) {
+        let _c = fs_api.asset_get_index("class_ui_item")
+        if ( !(_c < 0) ) { fs_box_class = _c }
+    }
+    _i = 0
+    while ( _i < ArrayLength(fs_key_fns) ) {
+        let _f = fs_lookup_fn(fs_key_fns[_i])
+        if ( _f == undefined ) { fs_all_off = true }
+        StructSet(fs_fn, fs_key_fns[_i], _f)
+        _i += 1
+    }
+    if ( fs_box_class == undefined ) { fs_all_off = true }
+    if ( FS_PROBE ) { fs_log("probe: rounds can stay in a container: " + String(fs_box_class != undefined)) }
     fs_fail = ""
     fs_log("found the game's scrap functions")
     return true
@@ -444,6 +484,8 @@ fs_scrap_parts = func(_back, _gains) {
         let _safe = false
         let _d = StructGet(_e, "data")
         if ( IsStruct(_d) ) { _safe = (StructGet(_d, "fs_scrap_protected") == true) }
+        -- Scrap all: a marked attachment comes back
+        if ( (_safe == false) and (fs_quiet != undefined) ) { _safe = fs_all_keeps(_e.item) }
         if ( (_safe == false) and (ItemGetCategory(_e.item) != "ammo") ) {
             let _ft = StructGet(fs_fn, "item_get_scrap")
             _type = _ft(_e.item)
@@ -534,6 +576,103 @@ fs_give = func(_id, _qty, _left, _data) {
             _rest = 0
         }
     }
+    return undefined
+}
+
+-- The item grid of the body or crate that is open, or undefined: no container, or another mod's own window.
+fs_box = func() {
+    if ( fs_box_class == undefined ) { return undefined }
+    if ( InventoryIsOpen() == false ) { return undefined }
+    let _fd = StructGet(fs_fn, "uiGetData")
+    let _data = _fd()
+    if ( IsStruct(_data) == false ) { return undefined }
+    if ( StructGet(_data, "chest_using") != true ) { return undefined }
+    -- the bag's own screen counts as a container too, without a target: its other side is the ground
+    let _target = StructGet(_data, "chest_target")
+    if ( _target == undefined ) { return undefined }
+    let _get = StructGet(fs_api, "variable_instance_get")
+    if ( _get == undefined ) { return undefined }
+    if ( _get(_target, "mods5_win") != undefined ) { return undefined }
+    -- a pet's pack: the player's own things, in a smaller grid
+    if ( _get(_target, "dlc_pet") == true ) { return undefined }
+    let _fr = StructGet(fs_fn, "uiLayerGetRoot")
+    let _ff = StructGet(fs_fn, "uiFindRelaxed")
+    -- the game's mark of a container's screen
+    if ( IsStruct(_ff(_fr("inventory layer"), "container hint move", true)) == false ) { return undefined }
+    let _grid = _ff(_fr("inventory layer"), "other inventory", true)
+    if ( IsStruct(_grid) == false ) { return undefined }
+    if ( IsArray(StructGet(_grid, "__children")) == false ) { return undefined }
+    return _grid
+}
+
+-- Put up to _qty rounds in the open container (_grid, from fs_box), as the game shows an item there: onto stacks of the same, then in free
+-- cells (8 x 11). Returns how many went in. What is in it is saved when it closes.
+fs_to_box = func(_grid, _id, _qty) {
+    if ( _grid == undefined ) { return 0 }
+    let _size = ItemGetSize(_id)
+    let _lim = ItemGetStackLimit(_id)
+    if ( (fs_cells(_id) != 1) or (IsNumber(_lim) == false) ) { return 0 }
+    if ( _lim < 1 ) { return 0 }
+    let _used = {}
+    let _rest = _qty
+    let _items = StructGet(_grid, "__children")
+    let _conv = StructGet(fs_fn, "ui_convert_element_to_loot")
+    let _i = 0
+    while ( _i < ArrayLength(_items) ) {
+        let _l = undefined
+        if ( IsStruct(StructGet(_items[_i], "__lootStruct")) ) { _l = _conv(_items[_i]) }     -- also brings its x and y up to date
+        _i += 1
+        if ( IsStruct(_l) == false ) { continue }
+        let _s = ItemGetSize(_l.item)
+        if ( IsArray(_s) == false ) { return _qty - _rest }
+        let _w = _s[0]
+        let _h = _s[1]
+        if ( StructGet(_l, "rotation") == 90 ) {
+            _w = _s[1]
+            _h = _s[0]
+        }
+        let _x = Floor((_l.x + 1) / 16)
+        let _y = Floor((_l.y + 1) / 16)
+        let _k = 0
+        while ( _k < (_w * _h) ) {
+            StructSet(_used, String(_x + (_k % _w)) + "," + String(_y + Floor(_k / _w)), true)
+            _k += 1
+        }
+        -- not onto a stack that is still to be searched, or that carries another mod's data
+        if ( (_l.item == _id) and (StructGet(_l, "seen") != false) and (StructGet(_l, "durability") == 100) and (IsStruct(StructGet(_l, "mod_data")) == false) ) {
+            let _add = Max(0, Min(_lim - _l.quantity, _rest))
+            _l.quantity = _l.quantity + _add
+            _rest -= _add
+        }
+    }
+    let _put = StructGet(fs_fn, "ui_convert_loot_to_element")
+    let _fr = StructGet(fs_fn, "uiLayerGetRoot")
+    _i = 0
+    while ( (_rest > 0) and (_i < 88) ) {
+        let _x = _i % 8
+        let _y = Floor(_i / 8)
+        _i += 1
+        if ( StructExists(_used, String(_x) + "," + String(_y)) ) { continue }
+        let _c = Min(_rest, _lim)
+        let _l = { item: _id, quantity: _c, x: _x * 16, y: _y * 16, rotation: 0, durability: 100,
+                   placement: "other inventory", seen: true, created_from_player: false }
+        let _el = _put(_l, fs_box_class, "other inventory", _fr("inventory layer"))
+        if ( IsStruct(_el) == false ) { break }
+        _rest -= _c
+    }
+    if ( _rest < _qty ) { fs_box_note(_id, _qty - _rest) }
+    return _qty - _rest
+}
+
+-- In co-op the game compares a container before and after: more of an item in it counts as handed over from the bag
+-- you started the raid with, and is taken out of its backup. These rounds were in the gun: note them as there before.
+fs_box_note = func(_id, _n) {
+    let _coop = fs_api.variable_global_get("coop")
+    if ( IsStruct(_coop) == false ) { return undefined }
+    let _snap = StructGet(_coop, "open_snap")
+    if ( IsStruct(_snap) == false ) { return undefined }
+    let _items = StructGet(_snap, "items")
+    if ( IsArray(_items) ) { ArrayPush(_items, { item: _id, quantity: _n }) }
     return undefined
 }
 
@@ -868,6 +1007,15 @@ fs_result_text = func(_lang, _name, _q, _parts, _gains, _back, _later) {
     return _t + "."
 }
 
+-- What is said about _n rounds that stayed in the container; "" for none
+fs_box_text = func(_lang, _n) {
+    if ( _n < 1 ) { return "" }
+    if ( _lang == "ko" ) { return " 탄약 " + String(_n) + "발은 그 자리에 두었습니다." }
+    if ( _lang == "zh" ) { return String(_n) + "发弹药留在原处。" }
+    if ( _lang == "zht" ) { return String(_n) + " 發彈藥留在原處。" }
+    return " " + String(_n) + " rounds left there."
+}
+
 -- _act is the row picked: FS_ACTION, or FS_ALL (a gun's parts are scrapped with it)
 fs_scrap = func(_loot, _act) {
     let _item = StructGet(_loot, "item")
@@ -955,12 +1103,14 @@ fs_scrap = func(_loot, _act) {
     fs_save_screen()
     let _bad = fs_no_room(_loot, _gains, _where)
     if ( _bad != undefined ) {
+        if ( fs_quiet != undefined ) { StructSet(fs_quiet, "room", true) }
         fs_say("Not enough room in your bag for " + fs_gains_text("en", [_bad]) + ".",
             "가방 공간이 부족합니다: " + fs_gains_text("ko", [_bad]),
             "背包空间不足，放不下" + fs_gains_text("zh", [_bad]) + "。",
             "背包空間不足，放不下 " + fs_gains_text("zht", [_bad]) + "。")
         return undefined
     }
+    let _box = fs_box()        -- looked up while nothing is taken yet
     if ( LootTake(_loot) == false ) {
         fs_say(_name + " can't be taken from there: move it to your bag first.",
             _name + ": 여기서는 꺼낼 수 없습니다. 먼저 가방으로 옮기세요.",
@@ -976,19 +1126,289 @@ fs_scrap = func(_loot, _act) {
         fs_give(_gains[_i].item, _gains[_i].n, _left, undefined)
         _i += 1
     }
+    -- the rounds are last in _back (fs_returns)
+    let _came = []
+    let _boxed = 0
+    let _waits = 0
     _i = 0
     while ( _i < ArrayLength(_back) ) {
-        fs_give(_back[_i].item, _back[_i].quantity, _left, StructGet(_back[_i], "data"))
+        let _e = _back[_i]
         _i += 1
+        let _n = _e.quantity
+        if ( ItemGetCategory(_e.item) == "ammo" ) {
+            -- what waits so far is kept before the screen is touched
+            if ( ArrayLength(_left) > 0 ) { fs_owe(_left) }
+            _waits += ArrayLength(_left)
+            _left = []
+            let _in = fs_to_box(_box, _e.item, _n)
+            _boxed += _in
+            _n -= _in
+        }
+        if ( _n > 0 ) {
+            ArrayPush(_came, { item: _e.item, quantity: _n })
+            fs_give(_e.item, _n, _left, StructGet(_e, "data"))
+        }
     }
+    _back = _came
     if ( ArrayLength(_left) > 0 ) { fs_owe(_left) }
     fs_weight()
-    let _later = (ArrayLength(_left) > 0)
-    fs_tell(fs_result_text("en", _name, _q, _parts, _gains, _back, _later),
-        fs_result_text("ko", _name, _q, _parts, _gains, _back, _later),
-        fs_result_text("zh", _name, _q, _parts, _gains, _back, _later),
-        fs_result_text("zht", _name, _q, _parts, _gains, _back, _later))
-    fs_log("scrapped " + _item + " x" + String(_q) + " from " + _where + " (" + _act + "): " + fs_gains_text("en", _gains) + ", back " + String(ArrayLength(_back)) + ", left " + String(ArrayLength(_left)))
+    if ( fs_quiet != undefined ) {
+        StructSet(fs_quiet, "done", true)
+        _i = 0
+        while ( _i < ArrayLength(_gains) ) {
+            fs_gain(fs_quiet.gains, _gains[_i].item, _gains[_i].n)
+            _i += 1
+        }
+    }
+    _waits += ArrayLength(_left)
+    let _later = (_waits > 0)
+    let _told = _boxed
+    if ( _later ) { _told = 0 }        -- a notice has 200 characters
+    fs_tell(fs_result_text("en", _name, _q, _parts, _gains, _back, _later) + fs_box_text("en", _told),
+        fs_result_text("ko", _name, _q, _parts, _gains, _back, _later) + fs_box_text("ko", _told),
+        fs_result_text("zh", _name, _q, _parts, _gains, _back, _later) + fs_box_text("zh", _told),
+        fs_result_text("zht", _name, _q, _parts, _gains, _back, _later) + fs_box_text("zht", _told))
+    fs_log("scrapped " + _item + " x" + String(_q) + " from " + _where + " (" + _act + "): " + fs_gains_text("en", _gains) + ", back " + String(ArrayLength(_back)) + ", rounds in the container " + String(_boxed) + ", left " + String(_waits))
+    return undefined
+}
+
+-- ---------------------------------------------------------------------------------------------
+-- Scrap all: a button on the screen of an open body, crate or ground bag. The first click asks, the second scraps
+-- everything in it that has a Scrap row, one item a frame, guns with their parts and then the rounds they leave.
+-- What is marked (Quality of Life's Protect and favorites), tracked, for a quest or not searched yet stays.
+-- ---------------------------------------------------------------------------------------------
+
+fs_all_stop = func(_why) {
+    fs_all_off = true
+    fs_log("no Scrap all button: " + _why)
+    return false
+}
+
+fs_depth = func() {
+    let _f = StructGet(fs_fn, "__uiGlobal")
+    let _ui = _f()
+    return [ArrayLength(StructGet(_ui, "__contextStack")), ArrayLength(StructGet(_ui, "__rootStack"))]
+}
+
+-- Building the button threw half way: close what it left open, or the game's next element would go in there.
+fs_all_mend = func() {
+    let _f = StructGet(fs_fn, "__uiGlobal")
+    let _ui = _f()
+    let _names = ["__contextStack", "__rootStack"]
+    let _i = 0
+    while ( _i < 2 ) {
+        let _stack = StructGet(_ui, _names[_i])
+        while ( ArrayLength(_stack) > fs_all_open[_i] ) { ArrayDelete(_stack, 0, 1) }
+        _i += 1
+    }
+    fs_all_open = undefined
+    return fs_all_stop("it could not be built")
+}
+
+-- Puts the button on the screen unless it is there.
+fs_all_button = func(_root) {
+    let _find = StructGet(fs_fn, "uiFindRelaxed")
+    if ( IsStruct(_find(_root, "field scrap all", true)) ) { return true }
+    if ( fs_all_file == false ) {
+        let _exists = StructGet(fs_api, "file_exists")
+        if ( (_exists == undefined) or (IsString(fs_folder) == false) ) { return fs_all_stop("this mod's folder is unknown") }
+        let _path = fs_folder + "/ui/scrap_all.ui"
+        if ( _exists(_path) == false ) { return fs_all_stop("ui/scrap_all.ui is missing") }
+        let _ensure = StructGet(fs_fn, "__uiFileEnsure")
+        let _entry = _ensure(FS_KEY)
+        if ( IsStruct(_entry) == false ) { return fs_all_stop("the UI's file table has another shape") }
+        StructSet(_entry, "__absolutePath", _path)
+        StructSet(_entry, "__hash", undefined)
+        StructSet(_entry, "__function", undefined)
+        fs_all_file = true
+    }
+    fs_all_open = fs_depth()
+    let _start = StructGet(fs_fn, "uiOpenExisting")
+    let _build = StructGet(fs_fn, "uiFileExecute")
+    let _end = StructGet(fs_fn, "uiClose")
+    _start(_root)
+    _build(FS_KEY)
+    _end()
+    let _now = fs_depth()
+    if ( (IsStruct(_find(_root, "field scrap all", true)) == false) or (_now[0] != fs_all_open[0]) or (_now[1] != fs_all_open[1]) ) { return fs_all_mend() }
+    fs_all_open = undefined
+    return true
+}
+
+-- Scrap all keeps items of this kind: for a quest, tracked, or a favorite of Quality of Life
+fs_all_keeps = func(_id) {
+    if ( ItemIsQuestItem(_id) ) { return true }
+    let _needs = ItemGetTracked(_id)
+    if ( IsArray(_needs) ) {
+        if ( ArrayLength(_needs) > 0 ) { return true }
+    }
+    let _marks = fs_api.variable_global_get("zs_qol_favorites")
+    if ( IsStruct(_marks) ) {
+        let _flags = StructGet(_marks, "flags")
+        if ( IsStruct(_flags) ) { return StructGet(_flags, _id) == true }
+    }
+    return false
+}
+
+-- _loot goes with Scrap all
+fs_all_takes = func(_loot) {
+    if ( IsStruct(_loot) == false ) { return false }
+    let _id = StructGet(_loot, "item")
+    if ( IsString(_id) == false ) { return false }
+    if ( (StructGet(_loot, "quantity") > 0) == false ) { return false }
+    if ( ItemExists(_id) == false ) { return false }
+    if ( fs_covers(_id) == false ) { return false }
+    if ( (StructGet(_loot, "seen") == false) or (StructGet(_loot, "fs_scrap_protected") == true) ) { return false }
+    return fs_all_keeps(_id) == false
+}
+
+-- { next, count, unseen }: the next item to scrap (guns first, their rounds stay behind for the end), how many there
+-- are, and what is still to be searched
+fs_all_look = func(_grid) {
+    let _items = StructGet(_grid, "__children")
+    let _next = undefined
+    let _gun = false
+    let _count = 0
+    let _unseen = []
+    let _i = 0
+    while ( _i < ArrayLength(_items) ) {
+        let _loot = StructGet(_items[_i], "__lootStruct")
+        _i += 1
+        if ( IsStruct(_loot) ) {
+            if ( StructGet(_loot, "seen") == false ) { ArrayPush(_unseen, _loot) }
+        }
+        if ( fs_all_takes(_loot) == false ) { continue }
+        if ( fs_in_list(fs_all.skip, _loot) ) { continue }
+        _count += 1
+        let _is_gun = (ItemGetCategory(_loot.item) == "weapon")
+        if ( (_next == undefined) or (_is_gun and (_gun == false)) ) {
+            _next = _loot
+            _gun = _is_gun
+        }
+    }
+    return { next: _next, count: _count, unseen: _unseen }
+}
+
+fs_all_label = func() {
+    let _n = String(fs_all.count)
+    if ( fs_all.run ) { return fs_t("Stop", "중지", "停止", "停止") }
+    if ( fs_all.ask > 0 ) {
+        return fs_t("Scrap " + _n + "?", _n + "개 폐기?", "分解" + _n + "件？", "分解" + _n + "件？")
+    }
+    return fs_t("Scrap all", "전부 폐기", "全部分解", "全部分解")
+}
+
+fs_all_done = func() {
+    let _s = fs_all
+    fs_all.run = false
+    if ( (_s.items < 1) and (_s.room == false) ) { return undefined }
+    let _n = String(_s.items)
+    let _en = ""
+    let _ko = ""
+    let _zh = ""
+    let _zht = ""
+    if ( _s.items > 0 ) {
+        _en = "Scrapped " + _n + " items: +" + fs_gains_text("en", _s.gains) + "."
+        if ( _s.items == 1 ) { _en = "Scrapped 1 item: +" + fs_gains_text("en", _s.gains) + "." }
+        _ko = "물품 " + _n + "개 폐기 완료. " + fs_gains_text("ko", _s.gains) + "를 얻었습니다."
+        _zh = "已分解" + _n + "件物品，获得" + fs_gains_text("zh", _s.gains) + "。"
+        _zht = "已分解 " + _n + " 件物品，獲得 " + fs_gains_text("zht", _s.gains) + "。"
+    }
+    if ( _s.room ) {
+        _en = _en + " No room in your bag for the rest."
+        _ko = _ko + " 가방 공간이 부족해 나머지는 남겨 두었습니다."
+        _zh = _zh + "背包空间不足，其余物品留在原处。"
+        _zht = _zht + "背包空間不足，其餘物品留在原處。"
+    }
+    fs_say(_en, _ko, _zh, _zht)
+    return undefined
+}
+
+fs_all_scrap = func(_loot) {
+    fs_quiet = { done: false, room: false, gains: fs_all.gains }
+    let _act = FS_ACTION
+    if ( ItemGetCategory(_loot.item) == "weapon" ) { _act = FS_ALL }
+    fs_scrap(_loot, _act)
+    let _did = fs_quiet
+    fs_quiet = undefined
+    if ( _did.done ) {
+        fs_all.items += 1
+    } else {
+        ArrayPush(fs_all.skip, _loot)
+        if ( _did.room ) { fs_all.room = true }
+    }
+    return undefined
+}
+
+-- Every frame with a player
+fs_all_frame = func() {
+    if ( fs_all_off ) { return undefined }
+    if ( fs_all_open != undefined ) { return fs_all_mend() }
+    if ( fs_quiet != undefined ) {
+        fs_quiet = undefined
+        return fs_all_stop("an item stopped it with an error")
+    }
+    if ( InventoryIsOpen() == false ) {
+        fs_all = undefined
+        return undefined
+    }
+    if ( GameIsInHub() or (fs_tried == false) or (fs_fail != "") ) { return undefined }
+    if ( CoopIsActive() and (CoopIsHost() == false) ) { return undefined }
+    let _grid = fs_box()
+    if ( _grid == undefined ) {
+        fs_all = undefined
+        return undefined
+    }
+    if ( fs_unlocked() == false ) { return undefined }
+    let _fd = StructGet(fs_fn, "uiGetData")
+    let _data = _fd()
+    let _target = StructGet(_data, "chest_target")
+    let _new = (fs_all == undefined)
+    if ( _new == false ) { _new = (fs_all.target != _target) }
+    if ( _new ) {
+        fs_all = { target: _target, ask: 0, run: false, skip: [], items: 0, gains: [], room: false, count: 0, look: 0, unseen: [] }
+        StructSet(_data, "fs_all_click", false)
+    }
+    if ( fs_all.ask > 0 ) { fs_all.ask -= 1 }
+    let _next = undefined
+    fs_all.look -= 1
+    if ( fs_all.run or (fs_all.look <= 0) ) {
+        fs_all.look = 10
+        let _seen = fs_all_look(_grid)
+        fs_all.count = _seen.count
+        -- what is revealed after the question was not in it
+        if ( (fs_all.run == false) and (fs_all.ask <= 0) ) { fs_all.unseen = _seen.unseen }
+        _next = _seen.next
+    }
+    StructSet(_data, "fs_all_label", fs_all_label())
+    StructSet(_data, "fs_all_ready", fs_all.count > 0)
+    let _fr = StructGet(fs_fn, "uiLayerGetRoot")
+    if ( fs_all_button(_fr("inventory layer")) == false ) { return undefined }
+    if ( StructGet(_data, "fs_all_click") == true ) {
+        StructSet(_data, "fs_all_click", false)
+        if ( fs_all.run ) { return fs_all_done() }         -- a click while it runs stops it
+        if ( fs_all.ask > (FS_ALL_ASK - FS_ALL_TWICE) ) { return undefined }
+        if ( fs_all.ask > 0 ) {
+            fs_all.ask = 0
+            fs_all.run = true
+            fs_all.skip = fs_all.unseen
+            fs_all.items = 0
+            fs_all.gains = []
+            fs_all.room = false
+            return undefined
+        }
+        if ( fs_all.count > 0 ) { fs_all.ask = FS_ALL_ASK }
+        return undefined
+    }
+    if ( fs_all.run == false ) { return undefined }
+    if ( ItemDragGet() != undefined ) { return undefined }
+    if ( _next == undefined ) {
+        fs_all_done()
+        fs_all.skip = []
+        fs_all.look = 0
+        return undefined
+    }
+    fs_all_scrap(_next)
     return undefined
 }
 
@@ -1311,7 +1731,7 @@ EventAssignFunction("language_changed", func(_language) {
 
 -- The mods can load before the game's saved settings: the title screen puts the labels right
 EventAssignFunction("draw_gui", func() {
-    if ( PlayerExists() ) { return undefined }
+    if ( PlayerExists() ) { return fs_all_frame() }
     if ( fs_button_sig != fs_button_state() ) { fs_buttons() }
     return undefined
 })
