@@ -11,6 +11,9 @@
 -- Everything else that is longer than its box (quests, dialogue, the trader's shelf, settings) already
 -- scrolls in the game and is left alone.
 --
+-- It also puts the game's sort keys on an open body or crate, where the game has none: one for the bag, one for what
+-- is in it (ui/*.ui, the game's own key and menu, built into the open screen; see SwSort).
+--
 -- Each notch makes the very call the click makes (ui_stash_populate, ux_bench_open_mode,
 -- ui_trader_populate, pda_tab_step), so the page left is saved as the game saves it. Changing a stash page
 -- rebuilds the grid from the save: nothing is done while a mouse button is down or an item is dragged, with a
@@ -29,7 +32,7 @@
 
 SW_NAME = "Scroll Everything"
 SW_ID = "scroll_everything"
-SW_VERSION = "v0.1.1"
+SW_VERSION = "v0.2.0"
 SW_PROBE = 3               -- log this many turns on each screen, for the first test in the game
 SW_MAX_ERRORS = 3
 SW_STASH_TABS = 14         -- the game's stash tabs, for a stash screen without them
@@ -39,6 +42,7 @@ SW_NEEDS = {
     workbench : ["ux_bench_pages", "ux_bench_open_mode", "ux_bench_turn_page"],
     trader : ["ui_trader_is_open", "ui_trader_populate"],
     pda : ["pda_input_live", "pda_tab_step"],
+    sort : ["uiOpenExisting", "uiClose", "uiFileExecute", "__uiFileEnsure"],
     sound : ["ux_ui_sound"]
 }
 
@@ -52,6 +56,11 @@ sw_errors = 0
 sw_has = {}                -- the screens whose functions are all there
 sw_was = undefined         -- what the screens showed on the frame before (SwShown)
 sw_seen = {}               -- turns logged on each screen
+SW_FILES = ["sort_bag.ui", "sort_box.ui", "sort_menu.ui"]
+SW_FILE_KEY = "scroll_everything/"      -- their names in the UI's file table (sort_box.ui names the menu so)
+sw_folder = undefined      -- this mod's folder
+sw_files = false           -- the files are in the table
+sw_open = undefined        -- how deep the UI was open before a key was built: left so = building it threw
 
 SwLog = func(_text) { ModLog(SW_VERSION + " | " + _text) }
 
@@ -104,6 +113,7 @@ SwSetup = func() {
     let _owner = SwOwner(_registry)
     if ( _owner == undefined ) { return SwStop("this mod's entry in the mod registry was not found") }
     StructSet(-(5), "__Mods_Context_Current", _owner)
+    sw_folder = StructGet(_owner, "file_path")
     -- the factory reads two globals this build may not define
     let _had3 = StructExists(-(5), "is_vec3")
     let _had4 = StructExists(-(5), "is_vec4")
@@ -381,6 +391,121 @@ SwPda = func(_d, _x, _y) {
     return undefined
 }
 
+-- ---- the sort keys of an open body or crate
+
+SwSortOff = func(_why) {
+    StructSet(sw_has, "sort", false)
+    SwLog("no sort keys on bodies and crates: " + _why)
+    return false
+}
+
+-- The files go into the UI's file table under names of their own. It reads each once.
+SwSortFiles = func() {
+    if ( sw_files ) { return true }
+    let _exists = StructGet(sw_api, "file_exists")
+    if ( !IsString(sw_folder) or (_exists == undefined) ) { return SwSortOff("this mod's folder is unknown") }
+    let _i = 0
+    while ( _i < ArrayLength(SW_FILES) ) {
+        let _path = sw_folder + "/ui/" + SW_FILES[_i]
+        if ( !_exists(_path) ) { return SwSortOff("ui/" + SW_FILES[_i] + " is missing") }
+        let _entry = SwCall1("__uiFileEnsure", SW_FILE_KEY + SW_FILES[_i])
+        if ( !IsStruct(_entry) ) { return SwSortOff("the UI's file table has another shape") }
+        StructSet(_entry, "__absolutePath", _path)
+        StructSet(_entry, "__hash", undefined)
+        StructSet(_entry, "__function", undefined)
+        _i += 1
+    }
+    sw_files = true
+    return true
+}
+
+SwDepth = func() {
+    let _ui = SwCall("__uiGlobal")
+    return [ArrayLength(StructGet(_ui, "__contextStack")), ArrayLength(StructGet(_ui, "__rootStack"))]
+}
+
+-- Building a key threw half way: close what it left open, or the game's next element would go in there.
+SwSortMend = func() {
+    let _ui = SwCall("__uiGlobal")
+    let _names = ["__contextStack", "__rootStack"]
+    let _i = 0
+    while ( _i < 2 ) {
+        let _stack = StructGet(_ui, _names[_i])
+        while ( ArrayLength(_stack) > sw_open[_i] ) { ArrayDelete(_stack, 0, 1) }
+        _i += 1
+    }
+    sw_open = undefined
+    return SwSortOff("a key could not be built")
+}
+
+-- Build one file into the open screen, as the game adds an element to it (ui_inventory_add_loot)
+SwSortKey = func(_root, _file, _name) {
+    sw_open = SwDepth()
+    SwCall1("uiOpenExisting", _root)
+    SwCall1("uiFileExecute", SW_FILE_KEY + _file)
+    SwCall("uiClose")
+    let _find = StructGet(sw_fn, "uiFindRelaxed")
+    let _ok = IsStruct(_find(_root, _name, true))
+    let _now = SwDepth()
+    if ( !_ok or (_now[0] != sw_open[0]) or (_now[1] != sw_open[1]) ) { return SwSortMend() }
+    sw_open = undefined
+    if ( StructGet(sw_seen, _name) == undefined ) {
+        StructSet(sw_seen, _name, 1)
+        SwLog("probe: " + _name + " added")
+    }
+    return true
+}
+
+SwUnseen = func(_grid) {
+    let _items = StructGet(_grid, "__children")
+    if ( !IsArray(_items) ) { return false }
+    let _i = 0
+    while ( _i < ArrayLength(_items) ) {
+        let _loot = StructGet(_items[_i], "__lootStruct")
+        if ( IsStruct(_loot) ) {
+            if ( StructGet(_loot, "seen") == false ) { return true }
+        }
+        _i += 1
+    }
+    return false
+}
+
+SwSort = func(_data) {
+    if ( StructGet(_data, "chest_using") != true ) { return undefined }
+    let _root = SwCall1("uiLayerGetRoot", "inventory layer")
+    if ( !IsStruct(_root) ) { return undefined }
+    let _find = StructGet(sw_fn, "uiFindRelaxed")
+    -- the game's mark of a container's screen, Quality of Life's too
+    if ( !IsStruct(_find(_root, "container hint move", true)) ) { return undefined }
+    let _grid = _find(_root, "other inventory", true)
+    if ( !IsStruct(_grid) or !IsStruct(_find(_root, "player inventory", true)) ) { return undefined }
+    -- a pet's pack has it as well, on a screen laid out differently
+    let _get = StructGet(sw_api, "variable_instance_get")
+    let _target = StructGet(_data, "chest_target")
+    if ( (_get == undefined) or (_target == undefined) ) { return undefined }
+    if ( _get(_target, "dlc_pet") == true ) { return undefined }
+    if ( !SwSortFiles() ) { return undefined }
+    if ( !IsStruct(_find(_root, "sort button", true)) ) {
+        if ( !SwSortKey(_root, "sort_bag.ui", "sort button") ) { return undefined }
+    }
+    StructSet(_data, "sw_sort_unseen", SwUnseen(_grid))
+    if ( !IsStruct(_find(_root, "stash sort button", true)) ) {
+        -- another mod's own window (a storage case, a shared page) keeps its order
+        if ( _get(_target, "mods5_win") != undefined ) { return undefined }
+        StructSet(_data, "sw_sort_ask", false)
+        SwSortKey(_root, "sort_box.ui", "stash sort button")
+        return undefined
+    }
+    if ( StructGet(_data, "sw_sort_ask") == true ) {
+        StructSet(_data, "sw_sort_ask", false)
+        CoopNotice(SwT("Search everything in it first, then sort.",
+            "먼저 안의 물품을 모두 수색한 뒤 정렬하세요.",
+            "请先搜索完里面的所有物品，再整理。",
+            "請先搜尋完裡面的所有物品，再整理。"), 3)
+    }
+    return undefined
+}
+
 SwWheel = func(_d, _data, _page_was) {
     if ( MouseCheckButton(mb_left) or MouseCheckButton(mb_right) ) { return undefined }
     if ( ItemDragGet() != undefined ) { return undefined }
@@ -447,15 +572,21 @@ EventAssignFunction("draw_gui", func() {
     if ( sw_off != "" ) { return undefined }
     if ( sw_step != "" ) {
         -- the last turn threw: the game has reported it
-        SwLog("a turn stopped with an error: " + sw_step)
+        SwLog("stopped with an error: " + sw_step)
+        let _sort = (sw_step == "sort keys")
         sw_step = ""
-        sw_errors += 1
+        if ( sw_open != undefined ) { SwSortMend() } else if ( _sort ) { SwSortOff("an error") } else { sw_errors += 1 }
         if ( sw_errors >= SW_MAX_ERRORS ) {
             SwStop("too many errors")
             return undefined
         }
     }
     let _data = SwCall("uiGetData")
+    if ( StructGet(sw_has, "sort") ) {
+        sw_step = "sort keys"
+        SwSort(_data)
+        sw_step = ""
+    }
     let _was = sw_was
     sw_was = SwShown(_data)
     let _d = 0

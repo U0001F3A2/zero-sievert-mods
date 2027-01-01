@@ -72,7 +72,10 @@ class Game:
         self.stocked = {"ammo", "weapons", "food"}
         self.calls, self.logs, self.notices, self.errors, self.events = [], [], [], [], {}
         self.pda = 0
-        self.G = {"Mods_Data": {"Scroll Everything": {"enabled": True, "event_functions": self.events}},
+        # an open body or crate: the elements the screen has, and what the UI has open
+        self.box, self.window, self.screen, self.broken, self.pet = [], None, None, None, False
+        self.context, self.roots, self.files, self.built = ["base"], ["base"], {}, []
+        self.G = {"Mods_Data": {"Scroll Everything": {"enabled": True, "event_functions": self.events, "file_path": os.path.join(ROOT, "mod")}},
                   "Ui_TraderPage_Selected": 0.0, "mods_api5_ui_state": {"lock_count": 0.0},
                   "__katspeak_get_gml_interface": Method(self.factory)}
         for n in [m for m in dir(self) if m.startswith("g_")]:
@@ -83,16 +86,47 @@ class Game:
 
     # the game's functions
     def g_uiGetData(self): return self.data
-    def g___uiGlobal(self): return {"__defaultOnion": {"__inputX": float(self.pointer[0]), "__inputY": float(self.pointer[1])}}
+    def g___uiGlobal(self): return {"__contextStack": self.context, "__rootStack": self.roots, "__defaultOnion": {"__inputX": float(self.pointer[0]), "__inputY": float(self.pointer[1])}}
 
     def el(self, box, **kw):
         l, t, r, b = [float((v + self.shift) * self.scale) for v in box]
         return {"__worldLeft": l, "__worldTop": t, "__worldRight": r, "__worldBottom": b, "__destroyed": False, **kw}
 
+    def open_box(self, *extra):
+        self.layers, self.data["chest_using"], self.data["chest_target"] = ["inventory layer"], True, 7.0
+        names = ["player inventory", "container hint move", *extra]
+        self.screen = {"__children": [{"__children": [{"identifier": "other inventory", "__children": self.box}] + [{"identifier": n} for n in names]}]}
+        return self
+
+    def g_uiOpenExisting(self, el):
+        self.context.insert(0, el)
+        if el is self.screen:
+            self.roots.insert(0, el)
+
+    def g_uiClose(self):
+        if self.context.pop(0) is self.roots[0]:
+            self.roots.pop(0)
+
+    def g___uiFileEnsure(self, key): return self.files.setdefault(key, {"__absolutePath": "nowhere"})
+
+    def g_uiFileExecute(self, key):
+        with open(self.files[key]["__absolutePath"], encoding="utf8") as f:
+            text = f.read()
+        name = text.split('identifier = "')[1].split('"')[0]
+        if self.broken == "half":
+            self.context.insert(0, "half built")
+        if self.broken in ("half", "throws"):
+            raise catspeak.CatspeakError("no such thing")
+        if self.broken != "empty":
+            self.context[0]["__children"][0]["__children"].append({"identifier": name})
+        self.built.append(name)
+
     def g_uiLayerGetRoot(self, layer):
         """The screens as their .ui files build them."""
         if layer not in self.layers:
             return None
+        if self.screen is not None:
+            return self.screen
         kids = []
         if layer == "inventory layer":
             kids.append(self.el((0, 0, 100, 1080), kitTab=False, index=40.0))   # another mod's toggle button
@@ -163,6 +197,7 @@ class Game:
         api = {"variable_global_get": self.G.get, "variable_global_set": self.G.__setitem__,
                "asset_get_index": lambda n: -1, "method": lambda s, i: None,
                "is_method": lambda v: isinstance(v, Method),
+               "file_exists": os.path.isfile, "variable_instance_get": lambda i, k: {"mods5_win": self.window, "dlc_pet": True if self.pet else None}.get(k),
                "mouse_wheel_up": lambda: self.wheel < 0, "mouse_wheel_down": lambda: self.wheel > 0}
         return catspeak.CatStruct({k: Method(v) for k, v in api.items() if k not in self.iface_lacks})
 
@@ -178,6 +213,7 @@ class Game:
             "StructRemove": lambda e, o, k: s(o).pop(k, None), "StructGetNames": lambda e, o: list(o),
             "ScriptGet": lambda e, n: self.G.get(n), "IsStruct": lambda e, v: isinstance(v, dict),
             "IsArray": lambda e, v: isinstance(v, list), "IsNumber": lambda e, v: num(v),
+            "IsString": lambda e, v: isinstance(v, str), "ArrayDelete": lambda e, a, i, n: a.__delitem__(slice(int(i), int(i + n))),
             "ArrayLength": lambda e, a: float(len(a)), "String": lambda e, v: text(v),
             "LanguageGetCurrent": lambda e: self.lang,
             "ArrayPush": lambda e, a, v: a.append(v), "Max": lambda e, a, b: max(a, b),
@@ -381,6 +417,83 @@ class Base:
             g.scroll(STASH, 1)
             self.assertEqual((len(g.notices), g.data["stash_page"], g.errors), (1, 0, []))
             self.assertTrue(any("off:" in x for x in g.logs))
+
+    # -- sort keys on an open body or crate
+    def names(self, g): return [e["identifier"] for e in g.screen["__children"][0]["__children"]]
+
+    def test_sort_keys_are_added_once_to_each_opened_container(self):
+        g = self.game()
+        for _ in range(2):
+            g.open_box()
+            for _ in range(5):
+                g.frame()
+            self.assertEqual(self.names(g)[-2:], ["sort button", "stash sort button"])
+            self.assertEqual((g.context, g.roots), (["base"], ["base"]))
+        self.assertEqual((len(g.built), g.errors), (4, []))
+        self.assertTrue(os.path.isfile(g.files["scroll_everything/sort_menu.ui"]["__absolutePath"]))
+
+    def test_no_sort_keys_elsewhere(self):
+        for change in (lambda g: g.data.update(chest_using=False), lambda g: g.screen["__children"][0]["__children"].pop(2),
+                       lambda g: g.layers.clear(), lambda g: setattr(g, "pet", True), lambda g: g.data.update(chest_target=None), lambda g: g.screen["__children"][0]["__children"].pop(1)):
+            g = self.game().open_box()
+            change(g)
+            g.frame()
+            g.frame()
+            self.assertEqual((g.built, g.errors), ([], []))
+        g = self.stash()
+        g.frame()
+        self.assertEqual(g.built, [])
+
+    def test_keys_that_are_there_already_are_kept(self):
+        g = self.game().open_box("sort button", "stash sort button")
+        g.frame()
+        self.assertEqual(g.built, [])
+
+    def test_another_mods_window_gets_only_the_bags_key(self):
+        g = self.game()
+        g.window = {"token": 1}
+        g.open_box()
+        g.frame()
+        g.frame()
+        self.assertEqual(g.built, ["sort button"])
+
+    def test_unsearched_items_come_first(self):
+        g = self.game(lang="english")
+        g.box = [{"__lootStruct": {"seen": True}}, {"__lootStruct": {"seen": False}}]
+        g.open_box()
+        g.frame()
+        self.assertTrue(g.data["sw_sort_unseen"])
+        g.data["sw_sort_ask"] = True
+        for _ in range(3):
+            g.frame()
+        self.assertEqual(g.notices, ["Search everything in it first, then sort."])
+        g.box[1]["__lootStruct"]["seen"] = True
+        g.frame()
+        self.assertFalse(g.data["sw_sort_unseen"])
+
+    def test_a_key_that_fails_is_cleaned_up_and_the_wheel_goes_on(self):
+        for how in ("throws", "half", "empty"):
+            g = self.game()
+            g.broken = how
+            g.open_box()
+            for _ in range(4):
+                g.frame()
+            self.assertEqual((g.context, g.roots), (["base"], ["base"]), how)
+            self.assertLessEqual(len(g.errors), 1)
+            self.assertEqual(sum("no sort keys" in l for l in g.logs), 1, g.logs)
+            g.screen = None
+            g.data.update(chest_using=False, stash_page=0.0)
+            g.frame()
+            g.scroll(STASH, 1)
+            self.assertEqual(g.data["stash_page"], 1)
+
+    def test_missing_functions_leave_the_wheel_alone(self):
+        for kw in ({"missing": ("uiFileExecute",)}, {"iface_lacks": ("file_exists",)}):
+            g = self.game(**kw)
+            g.open_box()
+            g.frame()
+            g.frame()
+            self.assertEqual((g.built, g.errors, g.notices), ([], [], []))
 
     def test_the_off_notice_is_in_the_players_language(self):
         for lang, text in OFF.items():
